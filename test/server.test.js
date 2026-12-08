@@ -576,7 +576,7 @@ test('/v1/platforms lists configured platforms', async (t) => {
   assert.deepStrictEqual((await only.req('GET', '/v1/platforms')).body, { platforms: ['discord'] });
 });
 
-test('link response carries say only for discord without oauth', async (t) => {
+test('link response carries say for discord with or without oauth, and never for telegram', async (t) => {
   const base = await setup(t);
   const dc = await discordConnector();
   const dcOauth = await discordConnector({ oauth: { redirectUri: 'https://bot.example/discord/oauth' } });
@@ -600,9 +600,15 @@ test('link response carries say only for discord without oauth', async (t) => {
   assert.strictEqual(d.url, 'https://discord.com/users/1579778312211927062');
   assert.strictEqual(d.expiresInSec, null);
 
+  // With OAuth: the one-click group link plus the channel line as a fallback;
+  // the direct-message way in stays the typed line.
   const o = await link('d2', 'group');
-  assert.strictEqual(o.say, null);
+  assert.strictEqual(o.say, `@OneTagAi connect ${o.code}`);
   assert.strictEqual(o.botName, 'OneTagAi');
+  assert.match(o.url, /&scope=bot\+webhook\.incoming&.*&response_type=code&.*&state=group\.[0-9a-f]{32}$/);
+  const od = await link('d2', 'dm');
+  assert.strictEqual(od.say, `connect ${od.code}`);
+  assert.strictEqual(od.url, 'https://discord.com/users/1579778312211927062');
 });
 
 test('the link budget is per platform, so a two-platform connect gets as many tries as a telegram-only one', async (t) => {

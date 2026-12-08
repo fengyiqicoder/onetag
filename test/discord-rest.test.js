@@ -412,3 +412,36 @@ test('bearer auth is sent for user-token calls and the token is never logged', a
   const all = logs.join('\n');
   for (const secret of [TOKEN, bearer, webhookToken]) assert.ok(!all.includes(secret), `log leaks ${secret}`);
 });
+
+test('a quick call never retries or waits: a 5xx, a 429 and an exhausted bucket fail at once', async (t) => {
+  const { fake, rest, sleeps } = await setup(t);
+  fake.respond('GET /channels/:id', () => ({ status: 502, body: { message: 'Bad Gateway', code: 0 } }));
+  await assert.rejects(rest.request('GET', '/channels/9', { quick: true }), (err) => err.status === 502);
+  assert.strictEqual(fake.calls.length, 1);
+  fake.rateLimitOnce('DELETE /webhooks/:id/:token', { retryAfter: 0.5 });
+  await assert.rejects(rest.request('DELETE', '/webhooks/1/tok', { auth: 'none', quick: true }), (err) => err.status === 429);
+  assert.strictEqual(fake.callsTo('DELETE /webhooks/:id/:token').length, 1);
+  // The bucket now waits 0.5 s: a quick call does not sleep it out.
+  await assert.rejects(rest.request('DELETE', '/webhooks/1/tok', { auth: 'none', quick: true }), (err) => err.status === 429);
+  assert.strictEqual(fake.callsTo('DELETE /webhooks/:id/:token').length, 1);
+  assert.deepStrictEqual(sleeps, []);
+});
+
+test('a quick call that hangs is cut off after quickTimeoutMs, without a retry', async () => {
+  let calls = 0;
+  const rest = createDiscordRest({
+    token: TOKEN,
+    quickTimeoutMs: 20,
+    fetch: (url, init) =>
+      new Promise((_, reject) => {
+        calls++;
+        init.signal.addEventListener('abort', () => reject(init.signal.reason));
+      }),
+    sleep: async () => {},
+    log: () => {},
+  });
+  const started = Date.now();
+  await assert.rejects(rest.request('GET', '/channels/1', { quick: true }), (err) => err.status === 0 && /timed out/.test(err.message));
+  assert.strictEqual(calls, 1);
+  assert.ok(Date.now() - started < 1000);
+});

@@ -19,7 +19,7 @@ function matches(pattern, method, path) {
 
 // Records every call as {method, path, query, headers, body} in `calls`.
 // Hooks:
-//   respond(routeKey, fn)  fn(call) returns {status = 200, headers, body};
+//   respond(routeKey, fn)  fn(call) returns {status = 200, headers, body}, or a promise of it;
 //                          a body of undefined with status 204 sends nothing.
 //                          Pass fn = null to remove the hook.
 //   rateLimitOnce(routeKey, {retryAfter, global, bucket})  the next matching
@@ -158,7 +158,8 @@ function createFakeDiscordRest() {
         send(res, { status: 404, body: { message: '404: Not Found', code: 0 } });
         return;
       }
-      send(res, handler(call));
+      // A hook may answer with a promise (one that never settles hangs the call).
+      Promise.resolve(handler(call)).then((r) => send(res, r));
     });
   });
 

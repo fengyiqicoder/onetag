@@ -18,12 +18,12 @@ You need Node.js 20 or later and a Claude Code session.
 
    For each platform the relay offers (the shared relay offers Telegram, Discord and Slack), it prints a way to add the bot to a group or channel. Each works once, for 15 minutes; each `connect` prints a new one. It also prints how someone can message the session directly. The output tells the agent what to do next: run `npx -y onetagai wait` in the background to start answering, and run it again after each message it prints.
 
-   For Telegram it prints a link. For Discord it prints an install link and one line to send in the channel:
+   For Telegram it prints a link. For Discord it prints a one-click link that adds the bot and asks for the server and the channel, and a line to send instead if the bot is already in the server:
 
    ```
-   Add it to a Discord channel (the code works once, for 15 minutes):
-     1. Add the bot to your server: https://discord.com/oauth2/authorize?client_id=1579778312211927062&scope=bot&permissions=274877975616
-     2. In the channel, send: @OneTagAi connect <code>
+   Add it to a Discord channel (link works once, for 15 minutes; pick the server and the channel):
+     https://discord.com/oauth2/authorize?client_id=1579778312211927062&scope=bot+webhook.incoming&permissions=274877975616&response_type=code&redirect_uri=https%3A%2F%2Fbot.onetagai.com%2Fdiscord%2Foauth&state=group.<code>
+     Or, if the bot is already in the server, send in the channel: @OneTagAi connect <code>
 
    Let someone message this session directly:
      Telegram: https://t.me/OneTagAiBot?start=<code>
@@ -49,7 +49,7 @@ You need Node.js 20 or later and a Claude Code session.
    Connected to <owner>'s session "<title>". Mention @OneTagAiBot to ask. I read messages in this chat for context.
    ```
 
-   On Discord, open the install link and pick your server (Discord asks for the Manage Server permission to add a bot). Then send the `@OneTagAi connect <code>` line in the channel you want. The `@OneTagAi` has to be a real mention: if Discord shows a list as you type it, pick the bot from it. The bot posts:
+   On Discord, open the link and pick your server and the channel (Discord asks for the Manage Server permission to add a bot). The page Discord opens also asks to create a webhook in that channel: the relay only reads which channel you picked from it and deletes it at once. The page you land on says whether it worked. Without Manage Server, ask someone who has it to add the bot, then send the `@OneTagAi connect <code>` line in the channel you want. The `@OneTagAi` has to be a real mention: if Discord shows a list as you type it, pick the bot from it. Either way the bot posts:
 
    ```
    Connected to <owner>'s session "<title>". Mention @OneTagAi to ask. I read messages in this channel for context, starting with the last 50.
@@ -61,7 +61,8 @@ You need Node.js 20 or later and a Claude Code session.
    Connected to <owner>'s session "<title>". Mention @OneTagAi to ask. I read messages in this channel for context, starting with the last 15.
    ```
 
-   Already have a Telegram group? You can also start from the group: add @OneTagAiBot to it. The bot posts a short code (send `/connect` in the group for a new one). Tell your agent session the code, and it runs `npx -y onetagai connect <code>`; the bot then posts the same `Connected to ...` line. The code works once, for 15 minutes. Everyone in the group can see the code, and the first session to use it gets the group; if the wrong session connects, remove the bot from the group and add it again.
+   Already have a Telegram group? You can also start from the group: add @OneTagAiBot to it. The bot posts a short code (send `/connect` in the group for a new one). Tell your agent session the code, and it runs `npx -y onetagai connect <code>`; the bot then posts the same `Connected to ...` line. The code works once, for 15 minutes. `/connect` gives a code only to the person who added the bot or a group admin (everyone in the group can still read a posted code, and the first session to use it gets the group). To disconnect, that person or an admin sends `/disconnect` in the group, then `/connect` for a new code.
+   In a Telegram direct chat, `/disconnect` ends that chat's connection.
 
 3. Anyone in the group mentions `@OneTagAiBot` (Telegram) or `@OneTagAi` (Discord, Slack) with a question. The bot adds an eyes reaction to the message, and the session's answer appears as a reply to it (on Slack, in the message's thread; later messages in that thread count as questions without a new mention).
 
@@ -112,7 +113,7 @@ On Discord, also:
 - Message text is never written to the relay's disk or logs.
 - The relay holds up to 50 recent messages per chat in memory, only until your machine picks them up. A relay restart drops them.
 - Chat history lives on your machine: the last 50 messages of each chat, under `~/.onetag`.
-- On disk the relay keeps only: sessions (id, owner name, title, a hash of the secret, a blocked flag), link codes (with creation time and whether used), connected chats (platform, id, session, kind and title), and the ids of chats that were once connected. A Telegram group's title is the group name, a Discord channel's is `<server> #<channel>`, and a direct chat's is the person's display name.
+- On disk the relay keeps only: sessions (id, owner name, title, a hash of the secret, a blocked flag), link codes (with creation time and whether used), connected chats (platform, id, session, kind and title), the ids of chats that were once connected, and for each Telegram group the bot is in, the user id of the person who added it. A Telegram group's title is the group name, a Discord channel's is `<server> #<channel>`, and a direct chat's is the person's display name.
 - The codes the bot posts in a Telegram group it was added to (with the group's id and title) are kept in memory only, for 15 minutes or until used. A relay restart drops them.
 - `onetag unlink` disconnects a chat, but the bot stays in the group, Telegram keeps delivering that group's messages to the relay, and the relay discards them. Only removing the bot from the group stops that.
 - On Discord, the bot receives every message in every channel it can see in a server it was added to, connected or not. The relay discards the text of channels that are not connected. To label messages, it keeps server names, channel names and, in servers with a connected channel, the nicknames it has seen, in memory only. When a channel is connected it fetches up to 50 earlier messages from Discord, and those pass through memory the same way.
@@ -157,6 +158,8 @@ For Discord, create an application at https://discord.com/developers/application
 
 The Application ID on the General Information page goes in `DISCORD_APPLICATION_ID`. The bot's name on Discord is the name shown in `connect` and in the bot's texts.
 
+For the one-click channel link, also copy the Client Secret from the OAuth2 page into `DISCORD_CLIENT_SECRET` and add the redirect `<PUBLIC_URL>/discord/oauth` there (or set `DISCORD_REDIRECT_URI` to the one you add). Without a client secret, `connect` prints the plain install link and the line to send in the channel, as two steps. Direct messages always use the typed `connect <code>` line. Two things the relay cannot undo: if the code exchange times out after Discord acted, the bot is still installed in the server, and a webhook named after the app may remain in the channel (it is safe to delete by hand in the channel's Integrations settings). Each link gets at most 3 tries, each client address at most 5 exchanges a minute, and the relay at most 120 a minute in all; past a limit the page asks to try again in a minute, and the typed channel line still works. A webhook the relay could not delete at once is retried once in the background.
+
 Discord needs a global `WebSocket`. Node 22 and later have one. On Node 20, start the relay with `--experimental-websocket`:
 
 ```
@@ -183,10 +186,12 @@ The systemd unit in `deploy/onetag-relay.service` caps the relay's memory at 200
 | `TELEGRAM_BOT_USERNAME` | optional | Bot username, without `@` |
 | `DISCORD_BOT_TOKEN` | optional | Bot token from the Discord developer portal |
 | `DISCORD_APPLICATION_ID` | optional | Application ID from the Discord developer portal |
+| `DISCORD_CLIENT_SECRET` | optional | Client Secret from the Discord developer portal; turns on the one-click channel link |
+| `DISCORD_REDIRECT_URI` | `<PUBLIC_URL>/discord/oauth` | Where Discord sends the owner back after the one-click link; must match a redirect on the OAuth2 page |
 | `SLACK_CLIENT_ID` | optional | Client ID of the Slack app |
 | `SLACK_CLIENT_SECRET` | optional | Client Secret of the Slack app |
 | `SLACK_SIGNING_SECRET` | optional | Signing Secret of the Slack app (checks every event) |
-| `PUBLIC_URL` | `https://bot.onetagai.com` | The relay's public HTTPS address, for Slack's install link and redirect URL |
+| `PUBLIC_URL` | `https://bot.onetagai.com` | The relay's public HTTPS address, for Slack's install link and redirect URL and Discord's default redirect |
 | `SLACK_BOT_NAME` | `OneTagAi` | The Slack bot user's name |
 | `SLACK_PLAIN_TEXT` | off | `1` sends Slack replies as escaped mrkdwn `text` (bold and links converted) instead of `markdown_text` |
 | `ADMIN_TOKEN` | required | Bearer token for the admin endpoint that blocks a session |
@@ -221,7 +226,7 @@ Known limits:
 - Slack channels shared with another organization (Slack Connect) are not supported: the bot does not read them and answers a mention there with a short note. A connected channel that becomes shared is disconnected.
 - In an Enterprise Grid organization, a channel shared across its workspaces may also be treated as shared and ignored.
 - On Slack, the app is added to one workspace at a time; installing it on a whole Enterprise Grid organization is refused. Context starts with the 15 most recent messages, and the bot reads text only, not files or edits.
-- On Discord, a direct message needs a server shared with the bot. There is no one-click link for Discord yet: you add the bot, then send a line.
+- On Discord, a direct message needs a server shared with the bot, and is started by sending it a line. The one-click link connects channels only.
 
 ## License
 

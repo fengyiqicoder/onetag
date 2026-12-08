@@ -6,13 +6,18 @@ bot.onetagai.com {
 			roll_size 20mb
 			roll_keep 5
 		}
-		# No IPs and no headers in the access log (headers carry session secrets).
+		# No IPs and no headers in the access log (headers carry session secrets), and no
+		# OAuth code or state from the Slack and Discord callbacks (state carries a link code).
 		format filter {
 			wrap json
 			fields {
 				request>remote_ip delete
 				request>client_ip delete
 				request>headers delete
+				request>uri query {
+					delete code
+					delete state
+				}
 			}
 		}
 	}

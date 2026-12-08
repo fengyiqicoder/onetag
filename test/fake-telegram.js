@@ -12,6 +12,9 @@ function createFakeTelegram({ id = 999, username = 'OneTagBot' } = {}) {
     offsets: [], // offset of every getUpdates call
     failReactions: false,
     failSend: null, // (body) => true makes that sendMessage fail
+    members: new Map(), // 'chatId:userId' -> status for getChatMember (default 'member')
+    memberCalls: [], // getChatMember bodies
+    failMembers: false,
     hang: new Set(), // methods that never get an answer
     hung: [], // methods that were left hanging
     url: null,
@@ -47,6 +50,15 @@ function createFakeTelegram({ id = 999, username = 'OneTagBot' } = {}) {
       }
       fake.reactions.push(body);
       reply(res, { ok: true, result: true });
+    },
+    getChatMember: (body, res) => {
+      fake.memberCalls.push(body);
+      if (fake.failMembers) {
+        reply(res, { ok: false, error_code: 400, description: 'Bad Request: chat not found' });
+        return;
+      }
+      const status = fake.members.get(`${body.chat_id}:${body.user_id}`) || 'member';
+      reply(res, { ok: true, result: { user: { id: body.user_id, is_bot: false, first_name: 'U' }, status } });
     },
     getUpdates: (body, res) => {
       const offset = body.offset || 0;

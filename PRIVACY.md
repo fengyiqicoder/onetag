@@ -7,7 +7,7 @@ This covers the shared OneTag bots, @OneTagAiBot on Telegram and OneTagAi on Dis
 - The bot reads every text message in a chat it is connected to (plus the caption of a photo or file when someone replies to it). Every such message, and every answer the session sends back, passes through the relay in plaintext.
 - Message text is never written to the relay's disk or logs.
 - The relay holds up to 50 recent messages per chat in memory, only until the owner's machine picks them up. A restart drops them.
-- When the bot is added to a Telegram group or a Slack channel, or someone sends it `/connect` there (on Slack: mentions it in a channel that is not connected), it posts a code. The relay keeps the code with that group's id and title in memory only, for up to 15 minutes or until a session uses it. A restart drops them.
+- When the bot is added to a Telegram group or a Slack channel, or, on Telegram, the person who added it or a group admin sends it `/connect` there (on Slack: anyone mentions it in a channel that is not connected), it posts a code. The relay keeps the code with that group's id and title in memory only, for up to 15 minutes or until a session uses it. A restart drops them.
 - Chat history lives on the owner's machine: the last 50 messages of each chat, under `~/.onetag`.
 - Telegram itself carries every message, under Telegram's own terms. Discord itself carries every message, under Discord's own terms. Slack itself carries every message, under Slack's own terms.
 
@@ -37,8 +37,9 @@ One file, `store.json`, holding:
 - Connected chats: platform, chat id, the session it belongs to, kind and title. A Telegram group's title is its name. A Discord channel's title is `<server> #<channel>`, and a connected Discord channel also stores its server id, so the relay can tell at start-up that the bot was removed from that server while it was down. For a direct chat the title is the other person's display name on that platform.
 - Slack workspaces the app is installed in: workspace id, workspace name, the bot's user id and the bot token (see "On Slack" above). A Slack chat id is `<workspace id>-<channel id>`, and a Slack channel's title is `<workspace> #<channel>`.
 - Chats that were once connected and then disconnected: platform and chat id only, so the bot can say `This chat was disconnected from its session.`
+- For each Telegram group the bot is in: the user id of the person who added it (no name), so that person can get codes and disconnect. It is deleted when the bot leaves the group, and moved when the group becomes a supergroup.
 
-Nothing else about chats is written to disk: no message text, no nicknames, no server or channel lists. The relay's logs contain session ids, chat ids and errors, not message text. To limit abuse it keeps, in memory only, the IP addresses that created sessions in the last hour.
+Nothing else about chats is written to disk: no message text, no names or nicknames, no server or channel lists. The relay's logs contain session ids, chat ids and errors, not message text. To limit abuse it keeps, in memory only, the IP addresses that created sessions in the last hour.
 
 ## What the owner's machine stores
 
@@ -57,6 +58,7 @@ OneTag has no analytics, tracking or ads. Apart from npm downloading the package
 ## Disconnecting
 
 - The owner runs `onetag unlink <platform>:<chatId>`. The binding is deleted from the relay at once. The bot stays in the group or server, so Telegram or Discord keeps delivering its messages to the relay, which discards them.
+- On Telegram, the person who added the bot or a group admin sends `/disconnect` in the group; in a direct chat, the person there sends `/disconnect`. This deletes the binding; the bot stays in the group.
 - On Telegram, anyone who can remove members removes the bot from the group. This deletes the binding and is the only way to stop Telegram sending the group's messages to the relay. In a Telegram direct chat, blocking the bot disconnects it.
 - On Discord, anyone who can remove members removes the bot from the server. This deletes the bindings of that server's channels and stops Discord sending the server's messages to the relay. If the relay was down when the bot was removed, it deletes those bindings when it next starts. Deleting a connected channel also disconnects it; if the relay was down when the channel was deleted, the binding stays on the relay until the owner runs `unlink`. Blocking the bot in a Discord direct chat does not tell the relay anything, so it does not disconnect the chat; the owner has to `unlink` it.
 - On Slack, anyone allowed to remove the app from a channel (`/remove @OneTagAi`) disconnects that channel and stops Slack sending its messages. Uninstalling the app from the workspace deletes the workspace's token and all its bindings on the relay.

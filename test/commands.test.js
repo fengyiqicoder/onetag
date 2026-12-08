@@ -1045,6 +1045,59 @@ test('connect with say prints the two numbered discord steps', async (t) => {
   );
 });
 
+test('connect against a relay with the one-click discord link prints it first and the channel line as the fallback', async (t) => {
+  const oneClick = (code) =>
+    'https://discord.com/oauth2/authorize?client_id=42&scope=bot+webhook.incoming&permissions=8&response_type=code&redirect_uri=https%3A%2F%2Fbot.onetagai.com%2Fdiscord%2Foauth&state=group.' +
+    code;
+  const s = await setup(t, {
+    discord: stubDiscord({ linkFor: (code, kind) => (kind === 'group' ? oneClick(code) : 'https://discord.com/users/42') }),
+  });
+  const res = await s.run(['connect', '--platform', 'discord']);
+  assert.strictEqual(res.code, 0, res.err);
+  const groupCode = /@OneTagAi connect (\S+)$/m.exec(res.out)[1];
+  const dmCode = /a direct message: connect (\S+)$/m.exec(res.out)[1];
+  assert.strictEqual(
+    res.out,
+    [
+      'OneTag is connected to this session.',
+      '',
+      'Add it to a Discord channel (link works once, for 15 minutes; pick the server and the channel):',
+      '  ' + oneClick(groupCode),
+      '  Or, if the bot is already in the server, send in the channel: @OneTagAi connect ' + groupCode,
+      '',
+      'Let someone message this session directly:',
+      '  Discord: send @OneTagAi a direct message: connect ' + dmCode,
+      '',
+      ...CONNECT_TAIL,
+    ].join('\n'),
+  );
+});
+
+test('a one-click discord link too long to print falls back to the plain install link and the channel line', async (t) => {
+  const long = (code) =>
+    'https://discord.com/oauth2/authorize?client_id=42&scope=bot+webhook.incoming&permissions=8&response_type=code&redirect_uri=' +
+    encodeURIComponent('https://relay.example.com/' + 'x'.repeat(120) + '/discord/oauth') +
+    '&state=group.' +
+    code;
+  const s = await setup(t, {
+    discord: stubDiscord({ linkFor: (code, kind) => (kind === 'group' ? long(code) : 'https://discord.com/users/42') }),
+  });
+  const res = await s.run(['connect', '--platform', 'discord']);
+  assert.strictEqual(res.code, 0, res.err);
+  const groupCode = /@OneTagAi connect (\S+)$/m.exec(res.out)[1];
+  assert.ok(long(groupCode).length > 300);
+  assert.ok(
+    res.out.includes(
+      [
+        'Add it to a Discord channel (the code works once, for 15 minutes):',
+        '  1. Add the bot to your server: https://discord.com/oauth2/authorize?client_id=42&scope=bot&permissions=8',
+        '  2. In the channel, send: @OneTagAi connect ' + groupCode,
+      ].join('\n'),
+    ),
+    res.out,
+  );
+});
+
 test('connect --platform discord prints only discord', async (t) => {
   const s = await setup(t, { discord: stubDiscord() });
   const res = await s.run(['connect', '--platform', 'discord']);

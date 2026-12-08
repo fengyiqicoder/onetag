@@ -72,6 +72,37 @@ test('group link expires after 15 minutes', () => {
   assert.deepStrictEqual(store.useLink(late, 'group'), { error: 'expired' });
 });
 
+test('peekLink does not consume a group code', () => {
+  let t = 1_000_000;
+  const store = createStore(tmpFile(), { now: () => t });
+  const { id } = store.createSession({ owner: 'max', title: 'work' });
+  const code = store.createLink(id, 'group');
+  assert.deepStrictEqual(store.peekLink(code, 'group'), { sessionId: id });
+  assert.deepStrictEqual(store.peekLink(code, 'group'), { sessionId: id });
+  assert.deepStrictEqual(store.useLink(code, 'group'), { sessionId: id });
+  assert.deepStrictEqual(store.peekLink(code, 'group'), { error: 'used' });
+  assert.deepStrictEqual(store.peekLink('f'.repeat(32), 'group'), { error: 'unknown' });
+  const dm = store.createLink(id, 'dm');
+  assert.deepStrictEqual(store.peekLink(dm, 'group'), { error: 'wrong_kind' });
+  const late = store.createLink(id, 'group');
+  t += 15 * 60 * 1000;
+  assert.deepStrictEqual(store.peekLink(late, 'group'), { error: 'expired' });
+  assert.deepStrictEqual(store.peekLink('__proto__', 'group'), { error: 'unknown' });
+});
+
+test('deleteLink removes one link and persists', () => {
+  const file = tmpFile();
+  const store = createStore(file);
+  const { id } = store.createSession({ owner: 'max', title: 'work' });
+  const a = store.createLink(id, 'group');
+  const b = store.createLink(id, 'group');
+  store.deleteLink(a);
+  store.deleteLink('__proto__');
+  assert.deepStrictEqual(store.peekLink(a, 'group'), { error: 'unknown' });
+  assert.deepStrictEqual(store.peekLink(b, 'group'), { sessionId: id });
+  assert.deepStrictEqual(createStore(file).peekLink(a, 'group'), { error: 'unknown' });
+});
+
 test('dm link is reusable until revoked', () => {
   let t = 1_000_000;
   const store = createStore(tmpFile(), { now: () => t });
@@ -284,4 +315,34 @@ test('slack teams are stored, listed, read back after reload and removed with th
   assert.deepStrictEqual(store.slackTeams(), ['T2']);
   assert.deepStrictEqual(createStore(file).slackTeams(), ['T2']);
   assert.deepStrictEqual(store.removeSlackTeam('T9'), []);
+});
+
+test('the user who added the bot to a chat is stored as an id only, survives reload and can be forgotten', () => {
+  const file = tmpFile();
+  const store = createStore(file);
+  assert.strictEqual(store.adderOf('telegram', '-100'), null);
+  store.setAdder('telegram', -100, 42);
+  assert.strictEqual(store.adderOf('telegram', '-100'), '42');
+  assert.strictEqual(store.adderOf('telegram', '-101'), null);
+  assert.strictEqual(store.adderOf('discord', '-100'), null);
+  assert.strictEqual(createStore(file).adderOf('telegram', '-100'), '42');
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).adders, { '["telegram","-100"]': '42' });
+  store.setAdder('telegram', '-100', 7);
+  assert.strictEqual(store.adderOf('telegram', '-100'), '7');
+  store.forgetAdder('telegram', '-100');
+  assert.strictEqual(store.adderOf('telegram', '-100'), null);
+  assert.strictEqual(createStore(file).adderOf('telegram', '-100'), null);
+  store.forgetAdder('telegram', '-999'); // no-op
+});
+
+test('an adder record moves to a new chat id (Telegram supergroup migration)', () => {
+  const file = tmpFile();
+  const store = createStore(file);
+  store.setAdder('telegram', '-100', 42);
+  store.moveAdder('telegram', -100, '-1009');
+  assert.strictEqual(store.adderOf('telegram', '-100'), null);
+  assert.strictEqual(store.adderOf('telegram', '-1009'), '42');
+  assert.strictEqual(createStore(file).adderOf('telegram', '-1009'), '42');
+  store.moveAdder('telegram', '-100', '-1009'); // already moved: no-op
+  assert.strictEqual(store.adderOf('telegram', '-1009'), '42');
 });

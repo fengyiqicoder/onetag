@@ -1,6 +1,6 @@
 {
   "name": "onetagai",
-  "version": "2.1.0",
+  "version": "2.2.0",
   "description": "Connect your AI session to any chat: bring a running Claude Code session into Telegram, Discord and Slack with one command. Also includes the OneTag browser SDK.",
   "license": "MIT",
   "author": "OneTag AI (https://onetagai.com)",

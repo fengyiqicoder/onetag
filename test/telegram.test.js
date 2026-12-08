@@ -16,6 +16,13 @@ const BOT = 'OneTagBot';
 const GROUP = { id: -100, type: 'supergroup', title: 'Team' };
 const BOB = { id: 1, is_bot: false, first_name: 'Bob', last_name: 'Lee', username: 'bob' };
 const BOB_DM = { id: 1, type: 'private', first_name: 'Bob', last_name: 'Lee', username: 'bob' };
+const ANNA = { id: 2, is_bot: false, first_name: 'Anna', username: 'anna' };
+const CAROL = { id: 3, is_bot: false, first_name: 'Carol', username: 'carol' };
+const NO_CODE = 'Only the person who added me or a group admin can get a connect code.';
+const NO_DISCONNECT = 'Only the person who added me or a group admin can disconnect.';
+const DISCONNECTED_NEW = 'Disconnected. Send /connect for a new code.';
+const NOT_BOUND = "This chat isn't connected.";
+const DISCONNECTED_DM = "Disconnected. Open a link from a session's owner to talk to a session again.";
 
 const HELP_TEXT = [
   "OneTag connects an AI session to a chat. People mention me, and the answer comes from the session running on its owner's computer, with all its context and memory.",
@@ -26,6 +33,7 @@ const HELP_TEXT = [
   `3. In the group, mention @${BOT} to ask, or reply to one of my messages.`,
   '',
   `Already have a group? Add me to it and send /connect@${BOT}: I'll post a code, and you tell your session to run "npx -y onetagai connect <code>".`,
+  `To disconnect a group, the person who added me or a group admin sends /disconnect@${BOT}. In a direct chat, send /disconnect.`,
   '',
   'Got a link from someone? Open it and type your question.',
   '',
@@ -116,10 +124,10 @@ async function setup(t, { sleep: limiterSleep, options = {} } = {}) {
     await tg.idle();
   };
   // The bot's own membership changing, as Telegram reports it.
-  ctx.member = (oldStatus, newStatus, chat = GROUP) => ({
+  ctx.member = (oldStatus, newStatus, chat = GROUP, from = BOB) => ({
     my_chat_member: {
       chat,
-      from: BOB,
+      from,
       date: 1700000000,
       ...(oldStatus ? { old_chat_member: { user: { id: 999, is_bot: true }, status: oldStatus } } : {}),
       new_chat_member: { user: { id: 999, is_bot: true }, status: newStatus },
@@ -360,6 +368,7 @@ test('dm messages count as mentions', async (t) => {
 
 test('mention in an unbound chat gets the not-connected text with a code', async (t) => {
   const c = await setup(t);
+  c.fake.members.set('-100:1', 'administrator');
   await c.handle(c.message('just chatting'));
   assert.deepStrictEqual(c.texts(), []);
   await c.handle(c.mention(`@${BOT} hello?`));
@@ -595,6 +604,7 @@ test('a reply cut off after some chunks reports a partial send; one with none po
 
 test('/connect in an unbound group posts a code; again within 15 minutes the same code', async (t) => {
   const c = await setup(t);
+  c.fake.members.set('-100:1', 'administrator');
   await c.handle(c.message('/connect'));
   c.clock.t += 14 * 60 * 1000;
   await c.handle(c.message(`/connect@${BOT}`));
@@ -642,6 +652,7 @@ test('/connect in a group bound to a live session says so; a deleted or blocked 
 
 test('/connect in a group bound to a session that no longer exists posts a code', async (t) => {
   const c = await setup(t);
+  c.fake.members.set('-100:1', 'creator');
   c.store.bind('telegram', '-100', 'gone', { kind: 'group', title: 'Team' });
   await c.handle(c.message('/connect'));
   assert.deepStrictEqual(c.texts(), [CODE_TEXT(codeIn(c.texts()[0]))]);
@@ -680,6 +691,7 @@ test('adding through a startgroup link binds without the join text', async (t) =
 
 test('a code is dropped when the chat is bound by link', async (t) => {
   const c = await setup(t);
+  c.fake.members.set('-100:1', 'administrator');
   await c.handle(c.message('/connect'));
   const code = codeIn(c.texts()[0]).replace('-', '');
   await c.bindGroup();
@@ -688,6 +700,7 @@ test('a code is dropped when the chat is bound by link', async (t) => {
 
 test('a code is dropped when the bot leaves or is kicked, and a pending join is cancelled', async (t) => {
   const c = await setup(t);
+  c.fake.members.set('-100:1', 'administrator');
   await c.handle(c.message('/connect'));
   const code = codeIn(c.texts()[0]).replace('-', '');
   await c.handle(c.member('member', 'left'));
@@ -716,4 +729,296 @@ test('announce posts the connected text to the chat without a reply target', asy
   await c.tg.idle();
   assert.deepStrictEqual(c.texts(), [ANNOUNCE]);
   assert.strictEqual(c.fake.sent[0].reply_parameters, undefined);
+});
+
+// ---- who may get a code or disconnect ----------------------------------------
+
+test('the user who added the bot is remembered; a promotion does not change it; leaving forgets it', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.member('left', 'member'));
+  assert.strictEqual(c.store.adderOf('telegram', '-100'), '1');
+  await c.handle(c.member('member', 'administrator', GROUP, ANNA));
+  assert.strictEqual(c.store.adderOf('telegram', '-100'), '1');
+  await c.handle(c.member('administrator', 'left', GROUP, ANNA));
+  assert.strictEqual(c.store.adderOf('telegram', '-100'), null);
+  await c.handle(c.member('left', 'member', GROUP, ANNA));
+  assert.strictEqual(c.store.adderOf('telegram', '-100'), '2');
+});
+
+test('the adder gets a code from /connect and a mention without an admin lookup', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.member('left', 'member'));
+  const code = codeIn(c.texts()[0]);
+  await c.handle(c.message('/connect'));
+  c.clock.t += 61 * 1000;
+  await c.handle(c.mention(`@${BOT} hi`));
+  assert.deepStrictEqual(c.texts(), [JOINED(code), CODE_TEXT(code), NOT_CONNECTED(code)]);
+  assert.deepStrictEqual(c.fake.memberCalls, []);
+});
+
+test('an admin or the creator gets a code; a plain member gets the refusal and no code', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.member('left', 'member', GROUP, CAROL));
+  const code = codeIn(c.texts()[0]);
+  c.fake.members.set('-100:1', 'administrator');
+  c.fake.members.set('-100:3', 'member'); // not consulted: Carol added the bot
+  await c.handle(c.message('/connect', { from: ANNA }));
+  assert.deepStrictEqual(c.texts(), [JOINED(code), NO_CODE]);
+  // A refusal does not use up the code reply: the admin still gets one.
+  await c.handle(c.message('/connect', { from: BOB }));
+  assert.deepStrictEqual(c.texts(), [JOINED(code), NO_CODE, CODE_TEXT(code)]);
+  assert.deepStrictEqual(
+    c.fake.memberCalls.map((b) => [String(b.chat_id), b.user_id]),
+    [['-100', 2], ['-100', 1]],
+  );
+  c.fake.members.set('-100:1', 'creator');
+  c.clock.t += 61 * 1000;
+  await c.handle(c.mention(`@${BOT} hi`, { from: BOB }));
+  assert.strictEqual(c.texts()[3], NOT_CONNECTED(code));
+});
+
+test('a plain member mentioning the unbound bot gets the refusal, at most once per chat per minute', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.mention(`@${BOT} hello?`, { from: ANNA }));
+  await c.handle(c.mention(`@${BOT} hello??`, { from: ANNA }));
+  await c.handle(c.message('/connect', { from: CAROL }));
+  assert.deepStrictEqual(c.texts(), [NO_CODE]);
+  c.clock.t += 61 * 1000;
+  await c.handle(c.message('/connect', { from: CAROL }));
+  assert.deepStrictEqual(c.texts(), [NO_CODE, NO_CODE]);
+  assert.strictEqual(c.texts().some((x) => /onetagai connect [A-Z0-9]{4}-/.test(x)), false);
+});
+
+test('a group the bot joined before adders were kept: admins only', async (t) => {
+  const c = await setup(t);
+  c.fake.members.set('-100:2', 'creator');
+  await c.handle(c.message('/connect', { from: BOB }));
+  await c.handle(c.message('/connect', { from: ANNA }));
+  assert.strictEqual(c.texts()[0], NO_CODE);
+  assert.strictEqual(c.texts()[1], CODE_TEXT(codeIn(c.texts()[1])));
+});
+
+test('admin lookups are cached for 60 seconds per chat and user, then asked again', async (t) => {
+  const c = await setup(t);
+  const t0 = c.clock.t;
+  c.fake.members.set('-100:1', 'administrator');
+  await c.handle(c.message('/connect'));
+  await c.handle(c.mention(`@${BOT} hi`));
+  assert.strictEqual(c.fake.memberCalls.length, 1);
+  await c.handle(c.message('/connect', { chat: { id: -101, type: 'group', title: 'Other' } }));
+  assert.strictEqual(c.fake.memberCalls.length, 2);
+  // Demoted: the cached answer holds until it is 60 seconds old.
+  c.fake.members.set('-100:1', 'member');
+  c.clock.t = t0 + 59 * 1000;
+  await c.handle(c.message('/connect', { from: BOB }));
+  assert.strictEqual(c.fake.memberCalls.length, 2);
+  // At 61 seconds the lookup happens again and sees the demotion.
+  c.clock.t = t0 + 61 * 1000;
+  await c.handle(c.message('/connect'));
+  assert.strictEqual(c.fake.memberCalls.length, 3);
+  assert.deepStrictEqual(c.fake.memberCalls[2], { chat_id: '-100', user_id: 1 });
+  assert.strictEqual(c.texts().at(-1), NO_CODE);
+});
+
+test('a reply the throttles would suppress costs no admin lookup', async (t) => {
+  const c = await setup(t);
+  c.fake.members.set('-100:1', 'administrator');
+  await c.handle(c.message('/connect', { from: ANNA })); // refusal: lookup 1
+  await c.handle(c.message('/connect', { from: BOB })); // code: lookup 2
+  await c.handle(c.message('/connect', { from: CAROL })); // both throttles used up
+  await c.handle(c.mention(`@${BOT} hi`, { from: { id: 4, is_bot: false, first_name: 'Dan' } }));
+  assert.strictEqual(c.fake.memberCalls.length, 2);
+  assert.deepStrictEqual(c.texts(), [NO_CODE, CODE_TEXT(codeIn(c.texts()[1]))]);
+});
+
+test('a failed admin lookup: the adder still gets a code, others are refused, one log line without chat text', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.member('left', 'member'));
+  const code = codeIn(c.texts()[0]);
+  c.fake.failMembers = true;
+  await c.handle(c.mention(`@${BOT} secret words`, { from: ANNA })); // looked up, fails
+  await c.handle(c.message('/connect', { from: BOB }));
+  assert.deepStrictEqual(c.texts(), [JOINED(code), NO_CODE, CODE_TEXT(code)]);
+  assert.strictEqual(c.fake.memberCalls.length, 1);
+  const lines = c.logs.filter((l) => l.join(' ').includes('getChatMember'));
+  assert.strictEqual(lines.length, 1);
+  assert.match(lines[0].join(' '), /^telegram getChatMember failed: 400 /);
+  assert.ok(!c.logs.some((l) => l.join(' ').includes('secret')));
+});
+
+test('a failed lookup is cached for 10 seconds only', async (t) => {
+  const c = await setup(t);
+  const t0 = c.clock.t;
+  c.fake.failMembers = true;
+  await c.handle(c.message('/connect', { from: ANNA }));
+  assert.deepStrictEqual(c.texts(), [NO_CODE]);
+  c.fake.failMembers = false;
+  c.fake.members.set('-100:2', 'administrator');
+  c.clock.t = t0 + 9 * 1000;
+  await c.handle(c.message('/connect', { from: ANNA })); // cached failure, refusal throttled
+  assert.strictEqual(c.fake.memberCalls.length, 1);
+  c.clock.t = t0 + 11 * 1000;
+  await c.handle(c.message('/connect', { from: ANNA }));
+  assert.strictEqual(c.fake.memberCalls.length, 2);
+  assert.deepStrictEqual(c.texts(), [NO_CODE, CODE_TEXT(codeIn(c.texts()[1]))]);
+});
+
+test('a lookup that never answers times out quickly and counts as failed; the adder is unaffected', async (t) => {
+  const c = await setup(t, { options: { memberTimeoutMs: 50 } });
+  await c.handle(c.member('left', 'member'));
+  const code = codeIn(c.texts()[0]);
+  c.fake.hang.add('getChatMember');
+  await c.handle(c.message('/connect', { from: ANNA }));
+  await c.handle(c.message('/connect', { from: BOB }));
+  assert.deepStrictEqual(c.texts(), [JOINED(code), NO_CODE, CODE_TEXT(code)]);
+  assert.deepStrictEqual(c.fake.hung, ['getChatMember']);
+  const lines = c.logs.filter((l) => l.join(' ').includes('getChatMember'));
+  assert.deepStrictEqual(lines.map((l) => l.join(' ')), ['telegram getChatMember timed out after 50 ms']);
+});
+
+test('stop is not held by a hanging admin lookup in the poll loop', async (t) => {
+  const c = await setup(t, { options: { memberTimeoutMs: 60_000 } });
+  c.fake.hang.add('getChatMember');
+  c.fake.push(c.message('/connect', { from: ANNA }));
+  for (let i = 0; i < 200 && !c.fake.hung.length; i++) await new Promise((r) => setTimeout(r, 10));
+  assert.deepStrictEqual(c.fake.hung, ['getChatMember']);
+  const t0 = Date.now();
+  await c.tg.stop();
+  assert.ok(Date.now() - t0 < 2000, 'stop waited for the lookup');
+});
+
+const ANON = { id: 1087968824, is_bot: true, first_name: 'Group', username: 'GroupAnonymousBot' };
+const CHANNEL_POST = { id: 777000, is_bot: false, first_name: 'Telegram' };
+const LINKED = { id: -500, type: 'channel', title: 'News' };
+
+test('an admin posting anonymously gets a code and can disconnect, with no lookup; nothing is published', async (t) => {
+  const c = await setup(t);
+  const anon = { from: ANON, extra: { sender_chat: GROUP } };
+  await c.handle(c.message('/connect', anon));
+  const code = codeIn(c.texts()[0]);
+  assert.deepStrictEqual(c.texts(), [CODE_TEXT(code)]);
+  c.clock.t += 61 * 1000;
+  await c.handle(c.mention(`@${BOT} hi`, anon));
+  assert.deepStrictEqual(c.texts(), [CODE_TEXT(code), NOT_CONNECTED(code)]);
+  await c.bindGroup();
+  await c.handle(c.mention(`@${BOT} question`, anon)); // not published, as before
+  await c.handle(c.message('/disconnect', anon));
+  assert.strictEqual(c.texts().at(-1), DISCONNECTED_NEW);
+  assert.strictEqual(c.store.bindingFor('telegram', '-100'), null);
+  assert.deepStrictEqual((await c.events()).map((e) => e.type), ['unbound']);
+  assert.deepStrictEqual(c.fake.memberCalls, []);
+});
+
+test('a post from a linked channel is refused without a lookup', async (t) => {
+  const c = await setup(t);
+  const post = { from: CHANNEL_POST, extra: { sender_chat: LINKED, is_automatic_forward: true } };
+  await c.handle(c.message('/connect', post));
+  assert.deepStrictEqual(c.texts(), [NO_CODE]);
+  await c.bindGroup();
+  c.clock.t += 61 * 1000;
+  await c.handle(c.message('/disconnect', post));
+  assert.deepStrictEqual(c.texts().slice(-1), [NO_DISCONNECT]);
+  assert.ok(c.store.bindingFor('telegram', '-100'));
+  // A bot claiming another chat as its sender is not an anonymous admin either.
+  c.clock.t += 61 * 1000;
+  await c.handle(c.message('/disconnect', { from: ANON, extra: { sender_chat: LINKED } }));
+  assert.ok(c.store.bindingFor('telegram', '-100'));
+  assert.deepStrictEqual(c.fake.memberCalls, []);
+});
+
+test('a supergroup migration moves the adder to the new chat id', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.member('left', 'member'));
+  const SUPER = { id: -1009, type: 'supergroup', title: 'Team' };
+  const OLD = { id: -100, type: 'group', title: 'Team' };
+  await c.handle(c.message(undefined, { chat: OLD, extra: { migrate_to_chat_id: -1009 } }));
+  await c.handle(c.message(undefined, { chat: SUPER, extra: { migrate_from_chat_id: -100 } }));
+  assert.strictEqual(c.store.adderOf('telegram', '-100'), null);
+  assert.strictEqual(c.store.adderOf('telegram', '-1009'), '1');
+  await c.handle(c.message('/connect', { chat: SUPER }));
+  assert.strictEqual(c.texts().at(-1), CODE_TEXT(codeIn(c.texts().at(-1))));
+  assert.deepStrictEqual(c.fake.memberCalls, []);
+});
+
+test('the new chat alone also moves the adder', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.member('left', 'member'));
+  await c.handle(c.message(undefined, { chat: { id: -1009, type: 'supergroup', title: 'Team' }, extra: { migrate_from_chat_id: -100 } }));
+  assert.strictEqual(c.store.adderOf('telegram', '-1009'), '1');
+  assert.strictEqual(c.store.adderOf('telegram', '-100'), null);
+});
+
+test('/disconnect by the adder unbinds like unlink, drops queued messages and codes, and says so', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.member('left', 'member'));
+  await c.bindGroup();
+  await c.handle(c.message('queued'));
+  await c.handle(c.message(`/disconnect@${BOT}`));
+  assert.strictEqual(c.store.bindingFor('telegram', '-100'), null);
+  assert.strictEqual(c.store.wasBound('telegram', '-100'), true);
+  const events = await c.events();
+  assert.deepStrictEqual(events.map((e) => e.type), ['unbound']);
+  assert.deepStrictEqual(events[0].chat, { platform: 'telegram', id: '-100', kind: 'group', title: 'Team' });
+  assert.deepStrictEqual(c.texts().slice(-1), [DISCONNECTED_NEW]);
+  assert.strictEqual(c.fake.sent.at(-1).reply_parameters.message_id, 3);
+  // Afterwards a mention gets the disconnected text and /connect a new code.
+  await c.handle(c.mention(`@${BOT} there?`, { from: ANNA }));
+  await c.handle(c.message('/connect'));
+  const code = codeIn(c.texts().at(-1));
+  assert.deepStrictEqual(c.texts().slice(-2), ['This chat was disconnected from its session.', CODE_TEXT(code)]);
+  // A code that was live is dropped by /disconnect.
+  c.store.bind('telegram', '-100', c.sid, { kind: 'group', title: 'Team' });
+  await c.handle(c.message('/disconnect'));
+  assert.deepStrictEqual(c.claims.take(code.replace('-', '')), { error: 'unknown' });
+});
+
+test('/disconnect by an admin works; by a plain member it is refused and the chat stays connected', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.handle(c.message('/disconnect', { from: ANNA }));
+  await c.handle(c.message('/disconnect', { from: ANNA })); // refusals are throttled per chat
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE, NO_DISCONNECT]);
+  assert.ok(c.store.bindingFor('telegram', '-100'));
+  c.fake.members.set('-100:1', 'administrator');
+  await c.handle(c.message('/disconnect', { from: BOB }));
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE, NO_DISCONNECT, DISCONNECTED_NEW]);
+  assert.strictEqual(c.store.bindingFor('telegram', '-100'), null);
+  assert.deepStrictEqual((await c.events()).map((e) => e.type), ['unbound']);
+});
+
+test('/disconnect in an unbound group says so; addressed elsewhere it is ignored; never published', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.message('/disconnect'));
+  assert.deepStrictEqual(c.texts(), [NOT_BOUND]);
+  await c.bindGroup();
+  await c.handle(c.message('/disconnect@OtherBot'));
+  c.clock.t += 61 * 1000;
+  await c.handle(c.message('/disconnect', { from: ANNA }));
+  assert.deepStrictEqual(c.texts(), [NOT_BOUND, ANNOUNCE, NO_DISCONNECT]);
+  assert.ok(c.store.bindingFor('telegram', '-100'));
+  assert.deepStrictEqual((await c.events()).map((e) => e.type), ['bound']);
+});
+
+test('/disconnect in a group of a blocked session gets no reply', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.member('left', 'member'));
+  await c.bindGroup();
+  c.store.setBlocked(c.sid, true);
+  const before = c.texts().length;
+  await c.handle(c.message('/disconnect'));
+  assert.strictEqual(c.texts().length, before);
+  assert.ok(c.store.bindingFor('telegram', '-100'));
+});
+
+test('/disconnect in a direct chat ends that chat\'s connection; unbound it says so', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.message('/disconnect', { chat: BOB_DM }));
+  assert.deepStrictEqual(c.texts(), [NOT_BOUND]);
+  const code = c.store.createLink(c.sid, 'dm');
+  await c.handle(c.message(`/start ${code}`, { chat: BOB_DM }));
+  await c.handle(c.message('/disconnect', { chat: BOB_DM }));
+  assert.deepStrictEqual(c.texts(), [NOT_BOUND, GREET, DISCONNECTED_DM]);
+  assert.strictEqual(c.store.bindingFor('telegram', '1'), null);
+  assert.deepStrictEqual((await c.events()).map((e) => e.type), ['unbound']);
+  assert.deepStrictEqual(c.fake.memberCalls, []);
 });

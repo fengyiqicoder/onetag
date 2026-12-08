@@ -129,6 +129,72 @@ test('relay starts with only discord vars (fake gateway)', async (t) => {
   assert.match(link.url, /^https:\/\/discord\.com\/oauth2\/authorize\?client_id=1579778312211927062&scope=bot&/);
 });
 
+test('with DISCORD_CLIENT_SECRET the group link is the one-click link, the dm stays typed, and /discord/oauth binds', async (t) => {
+  const f = await fakes(t);
+  const CHANNEL = '1300000000000000011';
+  const GUILD = '1300000000000000010';
+  f.discord.channels[CHANNEL] = { id: CHANNEL, type: 0, name: 'general', guild_id: GUILD };
+  f.discord.tokenResponse = {
+    access_token: 'ACCESS',
+    token_type: 'Bearer',
+    guild: { id: GUILD, name: 'Team' },
+    webhook: { id: '1300000000000000900', token: 'WH-TOKEN', channel_id: CHANNEL, guild_id: GUILD },
+  };
+  const { url, logs } = await start(t, { ...f.base, ...f.discordEnv, DISCORD_CLIENT_SECRET: 'SECRET' }, { withGateway: true });
+  const s = await newSession(url);
+  const group = await (await linkFor(url, s, 'discord', 'group')).json();
+  const redirect = encodeURIComponent('https://bot.onetagai.com/discord/oauth');
+  assert.strictEqual(
+    group.url,
+    `https://discord.com/oauth2/authorize?client_id=${APP_ID}&scope=bot+webhook.incoming&permissions=274877975616&response_type=code&redirect_uri=${redirect}&state=group.${group.code}`,
+  );
+  assert.strictEqual(group.say, `@OneTagAi connect ${group.code}`);
+  const dm = await (await linkFor(url, s, 'discord', 'dm')).json();
+  assert.strictEqual(dm.url, `https://discord.com/users/${APP_ID}`);
+  assert.strictEqual(dm.say, `connect ${dm.code}`);
+
+  const res = await fetch(url(`/discord/oauth?code=OAUTH-CODE-main&state=group.${group.code}&guild_id=${GUILD}&permissions=274877975616&iss=x`));
+  assert.strictEqual(res.status, 200);
+  assert.strictEqual(res.headers.get('content-type'), 'text/plain; charset=utf-8');
+  assert.strictEqual(await res.text(), 'Connected. OneTag posted in #general on Team. You can close this page.\n');
+  const [ex] = f.discord.callsTo('POST /oauth2/token');
+  assert.strictEqual(ex.headers.authorization, 'Basic ' + Buffer.from(`${APP_ID}:SECRET`).toString('base64'));
+  assert.strictEqual(ex.body.redirect_uri, 'https://bot.onetagai.com/discord/oauth');
+  assert.strictEqual(f.discord.callsTo('DELETE /webhooks/:id/:token').length, 1);
+  const all = logs.join('\n');
+  assert.strictEqual(ex.body.code, 'OAUTH-CODE-main');
+  for (const secret of ['SECRET', 'ACCESS', 'WH-TOKEN', 'OAUTH-CODE-main', group.code]) assert.ok(!all.includes(secret), all);
+});
+
+test('DISCORD_REDIRECT_URI overrides the callback address', async (t) => {
+  const f = await fakes(t);
+  const env = { ...f.base, ...f.discordEnv, DISCORD_CLIENT_SECRET: 'SECRET', DISCORD_REDIRECT_URI: 'https://example.com/cb' };
+  const { url } = await start(t, env, { withGateway: true });
+  const s = await newSession(url);
+  const group = await (await linkFor(url, s, 'discord', 'group')).json();
+  assert.strictEqual(new URL(group.url).searchParams.get('redirect_uri'), 'https://example.com/cb');
+});
+
+test('an unusable DISCORD_REDIRECT_URI is logged and Discord runs without the one-click link', async (t) => {
+  const f = await fakes(t);
+  const env = { ...f.base, ...f.discordEnv, DISCORD_CLIENT_SECRET: 'SECRET', DISCORD_REDIRECT_URI: 'http://example.com/cb' };
+  const { url, logs } = await start(t, env, { withGateway: true });
+  assert.ok(
+    logs.includes('onetag relay: discord one-click links disabled: DISCORD_REDIRECT_URI is not a valid https URL'),
+    logs.join('\n'),
+  );
+  const s = await newSession(url);
+  const group = await (await linkFor(url, s, 'discord', 'group')).json();
+  assert.match(group.url, /&scope=bot&permissions=274877975616$/);
+  assert.strictEqual((await fetch(url('/discord/oauth?code=a&state=b'))).status, 404);
+});
+
+test('without DISCORD_CLIENT_SECRET there is no /discord/oauth', async (t) => {
+  const f = await fakes(t);
+  const { url } = await start(t, { ...f.base, ...f.discordEnv }, { withGateway: true });
+  assert.strictEqual((await fetch(url('/discord/oauth?code=a&state=b'))).status, 404);
+});
+
 test('relay starts with both', async (t) => {
   const f = await fakes(t);
   const { get } = await start(t, { ...f.base, ...f.telegramEnv, ...f.discordEnv }, { withGateway: true });
@@ -336,6 +402,7 @@ test('a code the telegram bot posts can be claimed through the relay API', async
   const f = await fakes(t);
   const { url } = await start(t, { ...f.base, ...f.telegramEnv });
   const s = await newSession(url);
+  f.telegram.members.set('-100:1', 'administrator'); // only an admin or the adder gets a code
   f.telegram.push({
     message: {
       message_id: 1,

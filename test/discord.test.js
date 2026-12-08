@@ -572,12 +572,12 @@ test('linkFor with oauth builds the bot+webhook.incoming URL with state group.<c
     c.dc.linkFor(code, 'group'),
     `https://discord.com/oauth2/authorize?client_id=${APP_ID}&scope=bot+webhook.incoming&permissions=274877975616&response_type=code&redirect_uri=${redirect}&state=group.${code}`,
   );
-  assert.strictEqual(
-    c.dc.linkFor(code, 'dm'),
-    `https://discord.com/oauth2/authorize?client_id=${APP_ID}&integration_type=1&scope=applications.commands+identify&response_type=code&redirect_uri=${redirect}&state=dm.${code}`,
-  );
-  assert.strictEqual(c.dc.sayFor(code, 'group'), null);
-  assert.strictEqual(c.dc.sayFor(code, 'dm'), null);
+  // No one-click direct-message link: the typed line stays the way in, and
+  // the code-in-channel line stays the fallback for a server the bot is in.
+  assert.strictEqual(c.dc.linkFor(code, 'dm'), `https://discord.com/users/${APP_ID}`);
+  assert.ok(!c.dc.linkFor(code, 'dm').includes('integration_type'));
+  assert.strictEqual(c.dc.sayFor(code, 'group'), `@OneTagAi connect ${code}`);
+  assert.strictEqual(c.dc.sayFor(code, 'dm'), `connect ${code}`);
 });
 
 test('linkFor without oauth builds the plain install URL and sayFor gives "@OneTagAi connect <code>"', async (t) => {
@@ -632,8 +632,9 @@ test('a reading loop is not blocked by a slow send', async (t) => {
 test('bindChannel binds, announces and reports names; a used code is refused', async (t) => {
   const c = await setup(t, { oauth: { redirectUri: 'https://bot.onetagai.com/discord/oauth' } });
   const code = c.store.createLink(c.sid, 'group');
-  const res = await c.dc.bindChannel({ code, guildId: GUILD, channelId: CHANNEL });
+  const { announced, ...res } = await c.dc.bindChannel({ code, guildId: GUILD, channelId: CHANNEL });
   assert.deepStrictEqual(res, { ok: true, channelName: 'general', guildName: 'Team' });
+  assert.deepStrictEqual(await announced, { ok: true });
   await c.dc.idle();
   assert.deepStrictEqual(c.texts(), [ANNOUNCE]);
   assert.strictEqual(c.store.bindingFor('discord', CHANNEL).sessionId, c.sid);
@@ -650,9 +651,52 @@ test('bindChannel reports when the bot cannot post in the channel', async (t) =>
   const c = await setup(t);
   c.fake.respond('POST /channels/:id/messages', () => ({ status: 403, body: { code: 50001, message: 'Missing Access' } }));
   const code = c.store.createLink(c.sid, 'group');
-  const res = await c.dc.bindChannel({ code, guildId: GUILD, channelId: CHANNEL });
-  assert.deepStrictEqual(res, { ok: true, channelName: 'general', guildName: 'Team', canPost: false });
+  const { announced, ...res } = await c.dc.bindChannel({ code, guildId: GUILD, channelId: CHANNEL });
+  assert.deepStrictEqual(res, { ok: true, channelName: 'general', guildName: 'Team' });
+  assert.deepStrictEqual(await announced, { ok: false, canPost: false });
   assert.strictEqual(c.store.bindingFor('discord', CHANNEL).sessionId, c.sid);
+});
+
+test('bindChannel tells a channel the bot cannot see, a non-text channel and a failed announcement apart', async (t) => {
+  const c = await setup(t);
+  const code = c.store.createLink(c.sid, 'group');
+  const hidden = '1300000000000000077';
+  c.fake.respond('GET /channels/:id', () => ({ status: 403, body: { code: 50001, message: 'Missing Access' } }));
+  assert.deepStrictEqual(await c.dc.bindChannel({ code, guildId: GUILD, channelId: hidden }), { error: 'no_access' });
+  c.fake.respond('GET /channels/:id', () => ({ status: 200, body: { id: hidden, type: 2, name: 'Lounge', guild_id: GUILD } }));
+  assert.deepStrictEqual(await c.dc.bindChannel({ code, guildId: GUILD, channelId: hidden }), { error: 'not_text' });
+  assert.deepStrictEqual(c.store.peekLink(code, 'group'), { sessionId: c.sid });
+  c.fake.respond('GET /channels/:id', () => ({ status: 200, body: { id: '1300000000000000078', type: 0, name: 'x', guild_id: '1300000000000000099' } }));
+  assert.deepStrictEqual(await c.dc.bindChannel({ code, guildId: GUILD, channelId: '1300000000000000078' }), {
+    error: 'wrong_server',
+  });
+  c.fake.respond('POST /channels/:id/messages', () => ({ status: 400, body: { code: 0, message: 'nope' } }));
+  const { announced, ...res } = await c.dc.bindChannel({ code, guildId: GUILD, channelId: CHANNEL });
+  assert.deepStrictEqual(res, { ok: true, channelName: 'general', guildName: 'Team' });
+  assert.deepStrictEqual(await announced, { ok: false });
+});
+
+test('bindChannel looks the channel up with one quick call and does not wait for the announcement', async (t) => {
+  const opts = [];
+  let hang = false;
+  const c = await setup(t, {
+    restWrap: (real) => ({
+      request: (method, p, o) => {
+        opts.push([method, p, o]);
+        if (hang && method === 'POST') return new Promise(() => {});
+        return real.request(method, p, o);
+      },
+    }),
+  });
+  const fresh = '1300000000000000079';
+  c.fake.channels[fresh] = { id: fresh, type: 0, name: 'fresh', guild_id: GUILD };
+  hang = true;
+  const code = c.store.createLink(c.sid, 'group');
+  const res = await c.dc.bindChannel({ code, guildId: GUILD, channelId: fresh });
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(c.store.bindingFor('discord', fresh).sessionId, c.sid);
+  const lookup = opts.find(([m, p]) => m === 'GET' && p === `/channels/${fresh}`);
+  assert.strictEqual(lookup[2].quick, true);
 });
 
 test('bindDm opens the dm, binds it and greets', async (t) => {

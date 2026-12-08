@@ -1,0 +1,62 @@
+{
+  "name": "onetagai",
+  "version": "2.1.0",
+  "description": "Connect your AI session to any chat: bring a running Claude Code session into Telegram, Discord and Slack with one command. Also includes the OneTag browser SDK.",
+  "license": "MIT",
+  "author": "OneTag AI (https://onetagai.com)",
+  "homepage": "https://onetagai.com",
+  "keywords": [
+    "ai",
+    "agent",
+    "claude-code",
+    "telegram",
+    "discord",
+    "slack",
+    "bot",
+    "chat",
+    "cli",
+    "llm",
+    "onetag",
+    "onetagai",
+    "static-site",
+    "no-backend",
+    "browser",
+    "chatbot"
+  ],
+  "bin": {
+    "onetagai": "bin/onetag.js",
+    "onetag": "bin/onetag.js"
+  },
+  "main": "./sdk/index.js",
+  "module": "./sdk/index.js",
+  "types": "./sdk/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./sdk/index.d.ts",
+      "default": "./sdk/index.js"
+    },
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "bin/",
+    "lib/",
+    "skills/",
+    "sdk/",
+    "README.md",
+    "PRIVACY.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "scripts": {
+    "test": "node --test test/*.test.js"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/fengyiqicoder/onetag.git"
+  },
+  "bugs": {
+    "url": "https://github.com/fengyiqicoder/onetag/issues"
+  }
+}

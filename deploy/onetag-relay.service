@@ -1,0 +1,26 @@
+[Unit]
+Description=OneTag relay (shared bot + session relay)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+User=onetag
+Group=onetag
+WorkingDirectory=/opt/onetag
+EnvironmentFile=/etc/onetag.env
+Environment=DATA_DIR=/var/lib/onetag
+Environment=PORT=8787
+ExecStart=/usr/bin/node --experimental-websocket --max-old-space-size=120 lib/relay/main.js
+Restart=always
+MemoryMax=200M
+MemorySwapMax=0
+RestartSec=2
+NoNewPrivileges=true
+ProtectSystem=strict
+ProtectHome=true
+PrivateTmp=true
+ReadWritePaths=/var/lib/onetag
+
+[Install]
+WantedBy=multi-user.target

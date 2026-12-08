@@ -1,0 +1,719 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { createFakeTelegram } = require('./fake-telegram');
+const { createTelegram } = require('../lib/relay/telegram');
+const { createStore } = require('../lib/relay/store');
+const { createHub } = require('../lib/relay/hub');
+const { createLimiter } = require('../lib/relay/ratelimit');
+const { createClaims } = require('../lib/relay/claims');
+
+const BOT = 'OneTagBot';
+const GROUP = { id: -100, type: 'supergroup', title: 'Team' };
+const BOB = { id: 1, is_bot: false, first_name: 'Bob', last_name: 'Lee', username: 'bob' };
+const BOB_DM = { id: 1, type: 'private', first_name: 'Bob', last_name: 'Lee', username: 'bob' };
+
+const HELP_TEXT = [
+  "OneTag connects an AI session to a chat. People mention me, and the answer comes from the session running on its owner's computer, with all its context and memory.",
+  '',
+  'Connect your own session (Claude Code):',
+  '1. In the session, run: npx -y onetagai connect',
+  '2. Open the link it prints and pick a group. Or send the direct link to someone.',
+  `3. In the group, mention @${BOT} to ask, or reply to one of my messages.`,
+  '',
+  `Already have a group? Add me to it and send /connect@${BOT}: I'll post a code, and you tell your session to run "npx -y onetagai connect <code>".`,
+  '',
+  'Got a link from someone? Open it and type your question.',
+  '',
+  'I read the messages in a connected chat so the session has context. To stop, the owner runs: npx -y onetagai stop',
+].join('\n');
+const ANNOUNCE = `Connected to Ann's session "billing bug". Mention @${BOT} to ask. I read messages in this chat for context.`;
+const GREET = `You're talking to Ann's session "billing bug". Just type your question.`;
+const CODE_TEXT = (code) =>
+  [
+    'To connect this group to your AI session, tell the session to run:',
+    '',
+    'npx -y onetagai connect ' + code,
+    '',
+    `The code works once, for 15 minutes. Send /connect@${BOT} for a new one.`,
+  ].join('\n');
+const JOINED = (code) =>
+  "Hi, I'm OneTag. I bring an AI session into this chat: people mention me and the answer comes from the session on its owner's computer.\n\n" +
+  CODE_TEXT(code);
+const NOT_CONNECTED = (code) => "I'm not connected to a session here yet.\n\n" + CODE_TEXT(code);
+const ALREADY = 'This chat is already connected to Ann\'s session "billing bug". To switch, its owner runs: npx -y onetagai unlink';
+const CONNECT_IN_GROUP = 'Add me to a group and send /connect there: I will give you a code for your AI session.';
+// The formatted code inside a bot text.
+const codeIn = (text) => /npx -y onetagai connect ([A-Z0-9]{4}-[A-Z0-9]{4})/.exec(text)[1];
+
+// Everything a test needs, wired to a fake Telegram. The limiter's clock
+// advances instantly, so nothing waits in real time.
+async function setup(t, { sleep: limiterSleep, options = {} } = {}) {
+  const clock = { t: 1_000_000 };
+  const now = () => clock.t;
+  const sleep = async (ms) => {
+    clock.t += ms;
+  };
+  const fake = await createFakeTelegram({ id: 999, username: BOT });
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'onetag-tg-'));
+  const store = createStore(path.join(dir, 'store.json'), { now });
+  const hub = createHub({ now });
+  const limiter = createLimiter({ now, sleep: limiterSleep || sleep });
+  const claims = createClaims({ now });
+  const logs = [];
+  const tg = createTelegram({
+    token: 'TEST',
+    username: BOT,
+    apiBase: fake.url,
+    store,
+    hub,
+    limiter,
+    log: (...args) => logs.push(args),
+    now,
+    claims,
+    joinDelayMs: 0,
+    ...options,
+  });
+  await tg.start();
+  t.after(async () => {
+    await tg.stop();
+    await fake.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const session = store.createSession({ owner: 'Ann', title: 'billing bug' });
+  let nextMessageId = 1;
+  const ctx = { clock, fake, store, hub, tg, logs, claims, sid: session.id };
+
+  ctx.message = (text, { chat = GROUP, from = BOB, entities, reply, extra } = {}) => ({
+    message: {
+      message_id: nextMessageId++,
+      date: 1700000000,
+      chat,
+      from,
+      ...(text === undefined ? {} : { text }),
+      ...(entities ? { entities } : {}),
+      ...(reply ? { reply_to_message: reply } : {}),
+      ...extra,
+    },
+  });
+  // A message whose @OneTagBot token carries a mention entity, as Telegram sends it.
+  ctx.mention = (text, opts = {}) => {
+    const offset = text.toLowerCase().indexOf('@' + BOT.toLowerCase());
+    return ctx.message(text, { ...opts, entities: [{ type: 'mention', offset, length: BOT.length + 1 }] });
+  };
+  ctx.bindGroup = async (chat = GROUP) => {
+    const code = store.createLink(ctx.sid, 'group');
+    await ctx.handle(ctx.message(`/start@${BOT} ${code}`, { chat }));
+    return code;
+  };
+  // Handle an update and wait for the bot's background sends to settle.
+  ctx.handle = async (update) => {
+    await tg.handleUpdate(update);
+    await tg.idle();
+  };
+  // The bot's own membership changing, as Telegram reports it.
+  ctx.member = (oldStatus, newStatus, chat = GROUP) => ({
+    my_chat_member: {
+      chat,
+      from: BOB,
+      date: 1700000000,
+      ...(oldStatus ? { old_chat_member: { user: { id: 999, is_bot: true }, status: oldStatus } } : {}),
+      new_chat_member: { user: { id: 999, is_bot: true }, status: newStatus },
+    },
+  });
+  ctx.events = async (sid = ctx.sid) => (await hub.poll(sid, 0, 0)).events;
+  ctx.texts = () => fake.sent.map((b) => b.text);
+  return ctx;
+}
+
+test('group start with a valid code binds and announces with the exact text', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE]);
+  assert.strictEqual(c.store.bindingFor('telegram', '-100').sessionId, c.sid);
+  const events = await c.events();
+  assert.strictEqual(events.length, 1);
+  assert.strictEqual(events[0].type, 'bound');
+  assert.deepStrictEqual(events[0].chat, { platform: 'telegram', id: '-100', kind: 'group', title: 'Team' });
+});
+
+test('second use of a group code replies "already been used" and keeps the first binding', async (t) => {
+  const c = await setup(t);
+  const code = await c.bindGroup();
+  const other = c.store.createSession({ owner: 'Eve', title: 'x' });
+  await c.handle(c.message(`/start@${BOT} ${code}`));
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE, 'This link has already been used.']);
+  assert.strictEqual(c.store.bindingFor('telegram', '-100').sessionId, c.sid);
+  assert.notStrictEqual(c.store.bindingFor('telegram', '-100').sessionId, other.id);
+});
+
+test('same code in a second group is rejected', async (t) => {
+  const c = await setup(t);
+  const code = await c.bindGroup();
+  const second = { id: -200, type: 'group', title: 'Other' };
+  await c.handle(c.message(`/start@${BOT} ${code}`, { chat: second }));
+  assert.strictEqual(c.texts()[1], 'This link has already been used.');
+  assert.strictEqual(c.fake.sent[1].chat_id, -200);
+  assert.strictEqual(c.store.bindingFor('telegram', '-200'), null);
+  assert.strictEqual(c.store.bindingFor('telegram', '-100').sessionId, c.sid);
+});
+
+test('expired and unknown group codes get their exact texts', async (t) => {
+  const c = await setup(t);
+  const code = c.store.createLink(c.sid, 'group');
+  c.clock.t += 15 * 60 * 1000;
+  await c.handle(c.message(`/start@${BOT} ${code}`));
+  await c.handle(c.message(`/start@${BOT} nosuchcode`));
+  const dmCode = c.store.createLink(c.sid, 'dm');
+  await c.handle(c.message(`/start@${BOT} ${dmCode}`));
+  assert.deepStrictEqual(c.texts(), [
+    'This link has expired. Ask the owner for a new one.',
+    "This link isn't valid.",
+    "This link isn't valid.",
+  ]);
+  assert.strictEqual(c.store.bindingFor('telegram', '-100'), null);
+});
+
+test('a group bound to another session gets the bound_elsewhere text', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  const other = c.store.createSession({ owner: 'Eve', title: 'x' });
+  const code = c.store.createLink(other.id, 'group');
+  await c.handle(c.message(`/start ${code}`));
+  assert.strictEqual(c.texts()[1], 'This chat is already connected to another session. Disconnect it first.');
+  assert.strictEqual(c.store.bindingFor('telegram', '-100').sessionId, c.sid);
+});
+
+test('dm start binds and greets', async (t) => {
+  const c = await setup(t);
+  const code = c.store.createLink(c.sid, 'dm');
+  await c.handle(c.message(`/start ${code}`, { chat: BOB_DM }));
+  assert.deepStrictEqual(c.texts(), [GREET]);
+  assert.strictEqual(c.store.bindingFor('telegram', '1').kind, 'dm');
+  const events = await c.events();
+  assert.strictEqual(events.length, 1);
+  assert.strictEqual(events[0].type, 'guest_joined');
+  assert.deepStrictEqual(events[0].chat, { platform: 'telegram', id: '1', kind: 'dm', title: 'Bob Lee' });
+  assert.deepStrictEqual(events[0].from, { id: '1', name: 'Bob Lee' });
+});
+
+test('dm start without a code explains OneTag', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.message('/start', { chat: BOB_DM }));
+  assert.deepStrictEqual(c.texts(), [HELP_TEXT]);
+});
+
+test('/help answers in a direct chat, and in a group only when addressed to this bot', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.message('/help', { chat: BOB_DM }));
+  await c.handle(c.message('/help'));
+  await c.handle(c.message('/help@SomeOtherBot'));
+  await c.handle(c.message(`/help@${BOT}`));
+  assert.deepStrictEqual(c.texts(), [HELP_TEXT, HELP_TEXT]);
+  assert.deepStrictEqual(await c.events(), []);
+});
+
+test('dm start for a chat bound to another session switches it', async (t) => {
+  const c = await setup(t);
+  const first = c.store.createLink(c.sid, 'dm');
+  await c.handle(c.message(`/start ${first}`, { chat: BOB_DM }));
+  const other = c.store.createSession({ owner: 'Eve', title: 'refunds' });
+  const second = c.store.createLink(other.id, 'dm');
+  await c.handle(c.message(`/start ${second}`, { chat: BOB_DM }));
+  assert.strictEqual(c.store.bindingFor('telegram', '1').sessionId, other.id);
+  assert.strictEqual(c.texts()[1], `You're talking to Eve's session "refunds". Just type your question.`);
+  const oldEvents = await c.events();
+  assert.deepStrictEqual(oldEvents.map((e) => e.type), ['unbound']);
+  const newEvents = await c.events(other.id);
+  assert.deepStrictEqual(newEvents.map((e) => e.type), ['guest_joined']);
+});
+
+test('link for a blocked session is treated as invalid', async (t) => {
+  const c = await setup(t);
+  const code = c.store.createLink(c.sid, 'group');
+  c.store.setBlocked(c.sid, true);
+  await c.handle(c.message(`/start@${BOT} ${code}`));
+  assert.deepStrictEqual(c.texts(), ["This link isn't valid."]);
+  assert.strictEqual(c.store.bindingFor('telegram', '-100'), null);
+});
+
+test('group start again in a group bound to the same session announces again', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.bindGroup();
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE, ANNOUNCE]);
+  assert.strictEqual(c.store.bindingFor('telegram', '-100').sessionId, c.sid);
+});
+
+test('start commands are not published as messages', async (t) => {
+  const c = await setup(t);
+  const code = await c.bindGroup();
+  await c.handle(c.message(`/start@${BOT} ${code}`));
+  await c.handle(c.message(`/start@OtherBot abc`));
+  await c.handle(c.message(`/start`));
+  const events = await c.events();
+  assert.deepStrictEqual(events.map((e) => e.type), ['bound']);
+});
+
+test('plain group message is published with mentioned false and gets no reaction', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.handle(c.message('hello all'));
+  const events = (await c.events()).filter((e) => e.type === 'message');
+  assert.strictEqual(events.length, 1);
+  const e = events[0];
+  assert.strictEqual(e.text, 'hello all');
+  assert.strictEqual(e.mentioned, false);
+  assert.strictEqual(e.missed, false);
+  assert.strictEqual(e.replyTo, null);
+  assert.deepStrictEqual(e.chat, { platform: 'telegram', id: '-100', kind: 'group', title: 'Team' });
+  assert.deepStrictEqual(e.from, { id: '1', name: 'Bob Lee' });
+  assert.strictEqual(typeof e.messageId, 'number');
+  assert.strictEqual(e.ts, 1700000000 * 1000);
+  assert.deepStrictEqual(c.fake.reactions, []);
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE]);
+});
+
+test('@mention is published with mentioned true and the mention stripped', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.hub.poll(c.sid, 0, 0); // online, so no offline text
+  await c.handle(c.mention(`@${BOT} what broke?`));
+  await c.handle(c.mention('can you check @onetagbot'));
+  await c.handle(c.mention(`ask @${BOT} later`));
+  const events = (await c.events()).filter((e) => e.type === 'message');
+  assert.deepStrictEqual(events.map((e) => e.text), ['what broke?', 'can you check', `ask @${BOT} later`]);
+  assert.deepStrictEqual(events.map((e) => e.mentioned), [true, true, true]);
+});
+
+test('reply to the bot\'s own message counts as a mention', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.hub.poll(c.sid, 0, 0);
+  const botMsg = { message_id: 77, from: { id: 999, is_bot: true, first_name: 'OneTag', username: BOT }, chat: GROUP, text: 'earlier answer' };
+  await c.handle(c.message('and then?', { reply: botMsg }));
+  const otherMsg = { message_id: 78, from: { id: 2, is_bot: false, first_name: 'Cy' }, chat: GROUP, text: 'x'.repeat(2500) };
+  await c.handle(c.message('agreed', { reply: otherMsg }));
+  const events = (await c.events()).filter((e) => e.type === 'message');
+  assert.strictEqual(events[0].mentioned, true);
+  assert.deepStrictEqual(events[0].replyTo, { messageId: 77, fromName: 'OneTag', text: 'earlier answer' });
+  assert.strictEqual(events[1].mentioned, false);
+  assert.strictEqual(events[1].replyTo.fromName, 'Cy');
+  assert.strictEqual(events[1].replyTo.text.length, 2000);
+});
+
+test('mention while online gets a 👀 reaction and no text', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.hub.poll(c.sid, 0, 0);
+  const update = c.mention(`@${BOT} hi`);
+  await c.handle(update);
+  assert.deepStrictEqual(c.fake.reactions, [
+    { chat_id: -100, message_id: update.message.message_id, reaction: [{ type: 'emoji', emoji: '👀' }] },
+  ]);
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE]);
+  const events = (await c.events()).filter((e) => e.type === 'message');
+  assert.strictEqual(events[0].missed, false);
+});
+
+test('a failed reaction does not stop the event being published', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.hub.poll(c.sid, 0, 0);
+  c.fake.failReactions = true;
+  await c.handle(c.mention(`@${BOT} hi`));
+  const events = (await c.events()).filter((e) => e.type === 'message');
+  assert.strictEqual(events.length, 1);
+  assert.strictEqual(events[0].mentioned, true);
+  assert.ok(c.logs.length > 0);
+});
+
+test('mention while offline gets the offline text and missed true', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  const update = c.mention(`@${BOT} anyone?`);
+  await c.handle(update);
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE, "Ann's session is offline right now."]);
+  assert.deepStrictEqual(c.fake.sent[1].reply_parameters, {
+    message_id: update.message.message_id,
+    allow_sending_without_reply: true,
+  });
+  assert.deepStrictEqual(c.fake.reactions, []);
+  const events = (await c.events()).filter((e) => e.type === 'message');
+  assert.strictEqual(events[0].missed, true);
+  assert.strictEqual(events[0].mentioned, true);
+});
+
+test('dm messages count as mentions', async (t) => {
+  const c = await setup(t);
+  const code = c.store.createLink(c.sid, 'dm');
+  await c.handle(c.message(`/start ${code}`, { chat: BOB_DM }));
+  await c.handle(c.message('how do refunds work?', { chat: BOB_DM }));
+  const events = (await c.events()).filter((e) => e.type === 'message');
+  assert.strictEqual(events[0].mentioned, true);
+  assert.strictEqual(events[0].chat.kind, 'dm');
+});
+
+test('mention in an unbound chat gets the not-connected text with a code', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.message('just chatting'));
+  assert.deepStrictEqual(c.texts(), []);
+  await c.handle(c.mention(`@${BOT} hello?`));
+  await c.handle(c.message('hi', { chat: BOB_DM }));
+  const code = codeIn(c.texts()[0]);
+  assert.deepStrictEqual(c.texts(), [NOT_CONNECTED(code), HELP_TEXT]);
+  assert.deepStrictEqual(c.claims.take(code.replace('-', '')), {
+    platform: 'telegram',
+    chat: { id: '-100', kind: 'group', title: 'Team' },
+  });
+});
+
+test('mention after unbind gets the disconnected text', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  c.store.unbind('telegram', '-100');
+  await c.handle(c.message('plain'));
+  await c.handle(c.mention(`@${BOT} still there?`));
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE, 'This chat was disconnected from its session.']);
+});
+
+test('non-text and bot-authored messages are ignored', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.handle(c.message(undefined, { extra: { photo: [{ file_id: 'p' }], caption: `@${BOT}` } }));
+  await c.handle(c.mention(`@${BOT} beep`, { from: { id: 5, is_bot: true, first_name: 'Other' } }));
+  await c.handle(c.message('news', { chat: { id: -300, type: 'channel', title: 'C' } }));
+  const events = await c.events();
+  assert.deepStrictEqual(events.map((e) => e.type), ['bound']);
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE]);
+  assert.deepStrictEqual(c.fake.reactions, []);
+});
+
+test('send splits a 9000-char reply into 3 messages, first one replying to the question', async (t) => {
+  const c = await setup(t);
+  const text = 'a'.repeat(9000);
+  const result = await c.tg.send({ chatId: '-100', replyTo: 42, text });
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(c.fake.sent.length, 3);
+  assert.strictEqual(result.messageIds.length, 3);
+  assert.deepStrictEqual(c.fake.sent[0].reply_parameters, { message_id: 42, allow_sending_without_reply: true });
+  assert.strictEqual(c.fake.sent[1].reply_parameters, undefined);
+  assert.strictEqual(c.fake.sent[2].reply_parameters, undefined);
+  assert.strictEqual(c.texts().join(''), text);
+});
+
+test('send uses no parse_mode', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.tg.send({ chatId: '-100', text: '*bold* <b>x</b> _y_' });
+  assert.strictEqual(c.fake.sent.length, 2);
+  for (const body of c.fake.sent) assert.ok(!('parse_mode' in body));
+  assert.strictEqual(c.fake.sent[1].text, '*bold* <b>x</b> _y_');
+  assert.strictEqual(c.fake.sent[1].reply_parameters, undefined);
+});
+
+test('removal from a group unbinds', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.handle(c.message('queued'));
+  await c.handle({
+    my_chat_member: {
+      chat: GROUP,
+      from: BOB,
+      date: 1700000000,
+      old_chat_member: { user: { id: 999, is_bot: true }, status: 'member' },
+      new_chat_member: { user: { id: 999, is_bot: true }, status: 'kicked' },
+    },
+  });
+  assert.strictEqual(c.store.bindingFor('telegram', '-100'), null);
+  assert.strictEqual(c.store.wasBound('telegram', '-100'), true);
+  const events = await c.events();
+  assert.deepStrictEqual(events.map((e) => e.type), ['unbound']);
+  assert.deepStrictEqual(events[0].chat, { platform: 'telegram', id: '-100', kind: 'group', title: 'Team' });
+});
+
+test('blocked session gets no reply at all', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  c.store.setBlocked(c.sid, true);
+  await c.handle(c.mention(`@${BOT} offline mention`));
+  await c.hub.poll(c.sid, 0, 0);
+  await c.handle(c.mention(`@${BOT} online mention`));
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE]);
+  assert.deepStrictEqual(c.fake.reactions, []);
+});
+
+test('linkFor builds t.me links and the poll loop feeds pushed updates', async (t) => {
+  const c = await setup(t);
+  assert.strictEqual(c.tg.linkFor('abc', 'group'), `https://t.me/${BOT}?startgroup=abc`);
+  assert.strictEqual(c.tg.linkFor('abc', 'dm'), `https://t.me/${BOT}?start=abc`);
+  const code = c.store.createLink(c.sid, 'group');
+  c.fake.push(c.message(`/start@${BOT} ${code}`));
+  const { events } = await c.hub.poll(c.sid, 0, 2000);
+  assert.strictEqual(events[0].type, 'bound');
+  await c.tg.idle();
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE]);
+});
+
+test('a rate-limited chat does not delay events for another chat', async (t) => {
+  // A limiter sleep that never resolves: once chat A has used its slot, its
+  // next send waits forever.
+  const c = await setup(t, { sleep: () => new Promise(() => {}) });
+  const groupB = { id: -200, type: 'group', title: 'B' };
+  await c.bindGroup();
+  await c.bindGroup(groupB);
+  const timeout = (ms) =>
+    new Promise((_, reject) => {
+      const timer = setTimeout(() => reject(new Error('handleUpdate was blocked')), ms);
+      timer.unref();
+    });
+  // Offline mention in A: its offline text is stuck behind A's limiter.
+  await Promise.race([c.tg.handleUpdate(c.mention(`@${BOT} stuck?`)), timeout(1000)]);
+  await Promise.race([c.tg.handleUpdate(c.message('meanwhile in B', { chat: groupB })), timeout(1000)]);
+  const events = (await c.events()).filter((e) => e.type === 'message');
+  assert.deepStrictEqual(events.map((e) => [e.chat.id, e.text]), [['-100', 'stuck?'], ['-200', 'meanwhile in B']]);
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE, ANNOUNCE]); // A's offline text is still queued
+});
+
+test('a malformed update is skipped and the offset still advances', async (t) => {
+  const c = await setup(t);
+  const code = c.store.createLink(c.sid, 'group');
+  const [, validId] = c.fake.push([
+    { update_id: null, message: { bogus: true } },
+    c.message(`/start@${BOT} ${code}`),
+  ]);
+  const { events, cursor } = await c.hub.poll(c.sid, 0, 2000);
+  assert.deepStrictEqual(events.map((e) => e.type), ['bound']);
+  c.fake.push(c.message('after'));
+  const next = await c.hub.poll(c.sid, cursor, 2000);
+  assert.deepStrictEqual(next.events.map((e) => e.text), ['after']);
+  assert.ok(c.fake.offsets.includes(validId + 1));
+  assert.ok(c.logs.some((args) => /without update_id/.test(args[0])));
+  await c.tg.idle();
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE]);
+});
+
+test('a mention of a different handle does not count', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  const other = `@${BOT}X`;
+  await c.handle(c.message(`${other} hi`, { entities: [{ type: 'mention', offset: 0, length: other.length }] }));
+  await c.handle(c.message(`hi ${other}`, { entities: [{ type: 'mention', offset: 3, length: other.length }] }));
+  const events = (await c.events()).filter((e) => e.type === 'message');
+  assert.deepStrictEqual(events.map((e) => [e.text, e.mentioned]), [[`${other} hi`, false], [`hi ${other}`, false]]);
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE]);
+  assert.deepStrictEqual(c.fake.reactions, []);
+});
+
+test('a getUpdates that never answers times out and is retried with backoff', async (t) => {
+  const c = await setup(t, { options: { getUpdatesTimeoutMs: 100, callTimeoutMs: 100 } });
+  // The first long poll is already waiting; the next one hangs.
+  c.fake.hang.add('getUpdates');
+  c.fake.push({ message: { message_id: 1, date: 1700000000, chat: GROUP, from: BOB, text: 'wake the loop' } });
+  const end = Date.now() + 3000;
+  while (!c.logs.some((args) => /getUpdates failed, retrying/.test(args[0]) && /timed out/.test(args[1]))) {
+    assert.ok(Date.now() < end, 'no timeout logged: ' + JSON.stringify(c.logs));
+    await new Promise((r) => setTimeout(r, 20));
+  }
+  assert.ok(c.fake.hung.includes('getUpdates'));
+  const started = Date.now();
+  await c.tg.stop();
+  assert.ok(Date.now() - started < 500, 'stop waited for the backoff');
+});
+
+test('sendMessage and reactions that never answer time out', async (t) => {
+  const c = await setup(t, { options: { getUpdatesTimeoutMs: 5000, callTimeoutMs: 100 } });
+  await c.bindGroup();
+  await c.hub.poll(c.sid, 0, 0);
+  c.fake.hang.add('sendMessage');
+  c.fake.hang.add('setMessageReaction');
+  const started = Date.now();
+  assert.deepStrictEqual(await c.tg.send({ chatId: '-100', replyTo: 1, text: 'hello' }), { ok: false, messageIds: [] });
+  await c.handle(c.mention(`@${BOT} hi`));
+  assert.ok(Date.now() - started < 2000);
+  assert.ok(c.logs.some((args) => args[0] === 'telegram send failed:' && /timed out/.test(args[1])));
+  assert.ok(c.logs.some((args) => args[0] === 'telegram reaction failed:' && /timed out/.test(args[1])));
+});
+
+const IDLE_TEXT = "Ann's session isn't answering right now. Your question is saved and will be answered when it's back.";
+
+test('a mention while nobody has waited for over 10 minutes is queued and the guest is told, once per chat per 10 minutes', async (t) => {
+  const c = await setup(t);
+  const groupB = { id: -200, type: 'group', title: 'B' };
+  await c.bindGroup();
+  await c.bindGroup(groupB);
+  await c.hub.poll(c.sid, 0, 0, { idleSec: 601 });
+  const first = c.mention(`@${BOT} anyone?`);
+  await c.handle(first);
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE, ANNOUNCE, IDLE_TEXT]);
+  assert.deepStrictEqual(c.fake.sent[2].reply_parameters, { message_id: first.message.message_id, allow_sending_without_reply: true });
+  assert.deepStrictEqual(c.fake.reactions, []);
+  // Within the window the same chat gets the eyes reaction; another chat gets the text.
+  c.clock.t += 9 * 60 * 1000;
+  await c.hub.poll(c.sid, 0, 0, { idleSec: 1141 }); // still polling, still nobody waiting
+  const second = c.mention(`@${BOT} hello?`);
+  await c.handle(second);
+  await c.handle(c.mention(`@${BOT} and here?`, { chat: groupB }));
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE, ANNOUNCE, IDLE_TEXT, IDLE_TEXT]);
+  assert.deepStrictEqual(c.fake.reactions.map((r) => r.message_id), [second.message.message_id]);
+  c.clock.t += 60 * 1000;
+  await c.hub.poll(c.sid, 0, 0, { idleSec: 1201 });
+  await c.handle(c.mention(`@${BOT} still nobody?`));
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE, ANNOUNCE, IDLE_TEXT, IDLE_TEXT, IDLE_TEXT]);
+  // Every question was published for the session as usual, none of them missed.
+  const events = (await c.events()).filter((e) => e.type === 'message');
+  assert.deepStrictEqual(events.map((e) => [e.text, e.mentioned, e.missed]), [
+    ['anyone?', true, false],
+    ['hello?', true, false],
+    ['and here?', true, false],
+    ['still nobody?', true, false],
+  ]);
+});
+
+test('a mention with an idle time of 10 minutes or less gets the eyes reaction', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.hub.poll(c.sid, 0, 0, { idleSec: 600 });
+  await c.handle(c.mention(`@${BOT} hi`));
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE]);
+  assert.strictEqual(c.fake.reactions.length, 1);
+});
+
+test('a reply cut off after some chunks reports a partial send; one with none posted fails', async (t) => {
+  const c = await setup(t);
+  c.fake.failSend = () => c.fake.sent.length >= 1;
+  const partial = await c.tg.send({ chatId: '-100', replyTo: 42, text: 'a'.repeat(9000) });
+  assert.strictEqual(c.fake.sent.length, 1);
+  assert.deepStrictEqual(partial, { ok: true, partial: true, messageIds: [1000] });
+  const none = await c.tg.send({ chatId: '-100', replyTo: 43, text: 'b'.repeat(9000) });
+  assert.deepStrictEqual(none, { ok: false, messageIds: [] });
+});
+
+test('/connect in an unbound group posts a code; again within 15 minutes the same code', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.message('/connect'));
+  c.clock.t += 14 * 60 * 1000;
+  await c.handle(c.message(`/connect@${BOT}`));
+  const [first, second] = c.texts();
+  const code = codeIn(first);
+  assert.match(code, /^[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}-[ABCDEFGHJKMNPQRSTUVWXYZ23456789]{4}$/);
+  assert.deepStrictEqual(c.texts(), [CODE_TEXT(code), CODE_TEXT(code)]);
+  assert.strictEqual(c.fake.sent[0].reply_parameters.message_id, 1);
+  // Never published, and the session sees nothing.
+  assert.deepStrictEqual(await c.events(), []);
+  // Once taken, the next /connect gets a new code.
+  assert.ok(c.claims.take(code.replace('-', '')).chat);
+  // Within a minute of the last code reply the chat gets no further one.
+  await c.handle(c.message('/connect'));
+  assert.strictEqual(c.texts().length, 2);
+  c.clock.t += 61 * 1000;
+  await c.handle(c.message('/connect'));
+  assert.notStrictEqual(codeIn(c.texts()[2]), code);
+});
+
+test('/connect addressed to another bot, or with words after it, gets no code', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.message('/connect@OtherBot'));
+  await c.handle(c.message('/connect now please'));
+  assert.deepStrictEqual(c.texts(), []);
+});
+
+test('/connect in a direct chat says to use a group', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.message('/connect', { chat: BOB_DM }));
+  assert.deepStrictEqual(c.texts(), [CONNECT_IN_GROUP]);
+});
+
+test('/connect in a group bound to a live session says so; a deleted or blocked one differs', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.handle(c.message('/connect'));
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE, ALREADY]);
+  assert.deepStrictEqual((await c.events()).map((e) => e.type), ['bound']);
+  // Blocked: no reply at all, like every other message.
+  c.store.setBlocked(c.sid, true);
+  await c.handle(c.message('/connect'));
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE, ALREADY]);
+});
+
+test('/connect in a group bound to a session that no longer exists posts a code', async (t) => {
+  const c = await setup(t);
+  c.store.bind('telegram', '-100', 'gone', { kind: 'group', title: 'Team' });
+  await c.handle(c.message('/connect'));
+  assert.deepStrictEqual(c.texts(), [CODE_TEXT(codeIn(c.texts()[0]))]);
+});
+
+test('the bot added to a group posts the join text with a code, not as a reply', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.member('left', 'member'));
+  const code = codeIn(c.texts()[0]);
+  assert.deepStrictEqual(c.texts(), [JOINED(code)]);
+  assert.strictEqual(c.fake.sent[0].chat_id, '-100');
+  assert.strictEqual(c.fake.sent[0].reply_parameters, undefined);
+  // A mention afterwards repeats the same code.
+  await c.handle(c.mention(`@${BOT} hi`));
+  assert.strictEqual(c.texts()[1], NOT_CONNECTED(code));
+});
+
+test('join text also for administrator, kicked before, or no old status; never for a direct chat or a non-join', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.member('kicked', 'administrator', { id: -201, type: 'group', title: 'A' }));
+  await c.handle(c.member(null, 'member', { id: -202, type: 'supergroup', title: 'B' }));
+  await c.handle(c.member('member', 'administrator', { id: -203, type: 'group', title: 'C' }));
+  await c.handle(c.member('left', 'member', BOB_DM));
+  await c.handle(c.member('left', 'member', { id: -300, type: 'channel', title: 'Ch' }));
+  assert.deepStrictEqual(c.fake.sent.map((b) => b.chat_id), ['-201', '-202']);
+});
+
+test('adding through a startgroup link binds without the join text', async (t) => {
+  const c = await setup(t, { options: { joinDelayMs: 30 } });
+  const link = c.store.createLink(c.sid, 'group');
+  await c.tg.handleUpdate(c.member('left', 'member'));
+  await c.tg.handleUpdate(c.message(`/start@${BOT} ${link}`));
+  await c.tg.idle();
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE]);
+});
+
+test('a code is dropped when the chat is bound by link', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.message('/connect'));
+  const code = codeIn(c.texts()[0]).replace('-', '');
+  await c.bindGroup();
+  assert.deepStrictEqual(c.claims.take(code), { error: 'unknown' });
+});
+
+test('a code is dropped when the bot leaves or is kicked, and a pending join is cancelled', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.message('/connect'));
+  const code = codeIn(c.texts()[0]).replace('-', '');
+  await c.handle(c.member('member', 'left'));
+  assert.deepStrictEqual(c.claims.take(code), { error: 'unknown' });
+
+  const d = await setup(t, { options: { joinDelayMs: 30 } });
+  await d.tg.handleUpdate(d.member('left', 'member'));
+  await d.tg.handleUpdate(d.member('member', 'kicked'));
+  await d.tg.idle();
+  assert.deepStrictEqual(d.texts(), []);
+});
+
+test('stop cancels a pending join', async (t) => {
+  const c = await setup(t, { options: { joinDelayMs: 30 } });
+  await c.tg.handleUpdate(c.member('left', 'member'));
+  await c.tg.stop();
+  await new Promise((r) => setTimeout(r, 60));
+  await c.tg.idle();
+  assert.deepStrictEqual(c.texts(), []);
+});
+
+test('announce posts the connected text to the chat without a reply target', async (t) => {
+  const c = await setup(t);
+  const session = c.store.getSession(c.sid);
+  c.tg.announce({ id: '-100', kind: 'group', title: 'Team' }, session);
+  await c.tg.idle();
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE]);
+  assert.strictEqual(c.fake.sent[0].reply_parameters, undefined);
+});

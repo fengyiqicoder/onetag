@@ -1,0 +1,287 @@
+'use strict';
+
+const test = require('node:test');
+const assert = require('node:assert');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
+const { createStore } = require('../lib/relay/store');
+
+function tmpFile() {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'onetag-'));
+  return path.join(dir, 'store.json');
+}
+
+test('session auth accepts the right secret and rejects a wrong one', () => {
+  const store = createStore(tmpFile());
+  const { id, secret } = store.createSession({ owner: 'max', title: 'work' });
+  assert.match(id, /^[0-9a-f]{16}$/);
+  assert.match(secret, /^[0-9a-f]{48}$/);
+
+  const session = store.auth(id, secret);
+  assert.deepStrictEqual(session, { id, owner: 'max', title: 'work', blocked: false });
+
+  const wrong = (secret[0] === 'a' ? 'b' : 'a') + secret.slice(1);
+  assert.strictEqual(store.auth(id, wrong), null);
+  assert.strictEqual(store.auth(id, 'short'), null);
+  assert.strictEqual(store.auth('0000000000000000', secret), null);
+});
+
+test('blocked session fails auth', () => {
+  const store = createStore(tmpFile());
+  const { id, secret } = store.createSession({ owner: 'max', title: 'work' });
+  store.setBlocked(id, true);
+  assert.strictEqual(store.auth(id, secret), null);
+  assert.strictEqual(store.getSession(id).blocked, true);
+  store.setBlocked(id, false);
+  assert.strictEqual(store.auth(id, secret).id, id);
+});
+
+test('updateSession changes owner and title and persists', () => {
+  const file = tmpFile();
+  const store = createStore(file);
+  const { id } = store.createSession({ owner: 'max', title: 'work' });
+  store.updateSession(id, { title: 'home' });
+  assert.deepStrictEqual(store.getSession(id), { id, owner: 'max', title: 'home', blocked: false });
+  store.updateSession(id, { owner: 'anna' });
+  const reloaded = createStore(file);
+  assert.deepStrictEqual(reloaded.getSession(id), { id, owner: 'anna', title: 'home', blocked: false });
+});
+
+test('group link works once then reports used', () => {
+  const store = createStore(tmpFile());
+  const { id } = store.createSession({ owner: 'max', title: 'work' });
+  const code = store.createLink(id, 'group');
+  assert.match(code, /^[0-9a-f]{32}$/);
+  assert.deepStrictEqual(store.useLink(code, 'group'), { sessionId: id });
+  assert.deepStrictEqual(store.useLink(code, 'group'), { error: 'used' });
+  assert.deepStrictEqual(store.useLink('f'.repeat(32), 'group'), { error: 'unknown' });
+  const dm = store.createLink(id, 'dm');
+  assert.deepStrictEqual(store.useLink(dm, 'group'), { error: 'wrong_kind' });
+});
+
+test('group link expires after 15 minutes', () => {
+  let t = 1_000_000;
+  const store = createStore(tmpFile(), { now: () => t });
+  const { id } = store.createSession({ owner: 'max', title: 'work' });
+  const early = store.createLink(id, 'group');
+  const late = store.createLink(id, 'group');
+  t += 15 * 60 * 1000 - 1;
+  assert.deepStrictEqual(store.useLink(early, 'group'), { sessionId: id });
+  t += 1;
+  assert.deepStrictEqual(store.useLink(late, 'group'), { error: 'expired' });
+});
+
+test('dm link is reusable until revoked', () => {
+  let t = 1_000_000;
+  const store = createStore(tmpFile(), { now: () => t });
+  const { id } = store.createSession({ owner: 'max', title: 'work' });
+  const code = store.createLink(id, 'dm');
+  assert.match(code, /^[0-9a-f]{32}$/);
+  assert.deepStrictEqual(store.useLink(code, 'dm'), { sessionId: id });
+  t += 24 * 60 * 60 * 1000;
+  assert.deepStrictEqual(store.useLink(code, 'dm'), { sessionId: id });
+  const group = store.createLink(id, 'group');
+  store.revokeLinks(id, 'dm');
+  assert.deepStrictEqual(store.useLink(code, 'dm'), { error: 'unknown' });
+  t = 1_000_000 + 24 * 60 * 60 * 1000;
+  assert.deepStrictEqual(store.useLink(group, 'group'), { sessionId: id });
+  const another = store.createLink(id, 'group');
+  store.revokeLinks(id);
+  assert.deepStrictEqual(store.useLink(another, 'group'), { error: 'unknown' });
+});
+
+test('binding a chat already bound to another session reports bound_elsewhere and keeps the first', () => {
+  const store = createStore(tmpFile());
+  const a = store.createSession({ owner: 'max', title: 'a' }).id;
+  const b = store.createSession({ owner: 'max', title: 'b' }).id;
+  assert.deepStrictEqual(store.bind('telegram', '-100', a, { kind: 'group', title: 'Team' }), { ok: true });
+  assert.deepStrictEqual(store.bind('telegram', '-100', b, { kind: 'group', title: 'Other' }), {
+    error: 'bound_elsewhere',
+    sessionId: a,
+  });
+  assert.deepStrictEqual(store.bindingFor('telegram', '-100'), { sessionId: a, kind: 'group', title: 'Team' });
+  assert.deepStrictEqual(store.chatsOf(a), [{ platform: 'telegram', chatId: '-100', kind: 'group', title: 'Team' }]);
+  assert.deepStrictEqual(store.chatsOf(b), []);
+});
+
+test('rebinding the same session is ok', () => {
+  const store = createStore(tmpFile());
+  const a = store.createSession({ owner: 'max', title: 'a' }).id;
+  assert.deepStrictEqual(store.bind('telegram', '42', a, { kind: 'dm', title: 'Max' }), { ok: true });
+  assert.deepStrictEqual(store.bind('telegram', '42', a, { kind: 'dm', title: 'Max F' }), { ok: true });
+  assert.deepStrictEqual(store.bindingFor('telegram', '42'), { sessionId: a, kind: 'dm', title: 'Max F' });
+  assert.strictEqual(store.chatsOf(a).length, 1);
+});
+
+test('state survives reload from file', () => {
+  let t = 1_000_000;
+  const file = tmpFile();
+  const store = createStore(file, { now: () => t });
+  const { id, secret } = store.createSession({ owner: 'max', title: 'work' });
+  store.setBlocked(id, true);
+  store.setBlocked(id, false);
+  const group = store.createLink(id, 'group');
+  const dm = store.createLink(id, 'dm');
+  // Created last: creating a link prunes the session's used group links.
+  const used = store.createLink(id, 'group');
+  store.useLink(used, 'group');
+  store.bind('telegram', '-100', id, { kind: 'group', title: 'Team' });
+  store.bind('telegram', '7', id, { kind: 'dm', title: 'Max' });
+  store.unbind('telegram', '7');
+
+  const re = createStore(file, { now: () => t });
+  assert.deepStrictEqual(re.auth(id, secret), { id, owner: 'max', title: 'work', blocked: false });
+  assert.deepStrictEqual(re.useLink(used, 'group'), { error: 'used' });
+  assert.deepStrictEqual(re.useLink(group, 'group'), { sessionId: id });
+  assert.deepStrictEqual(re.useLink(dm, 'dm'), { sessionId: id });
+  assert.deepStrictEqual(re.bindingFor('telegram', '-100'), { sessionId: id, kind: 'group', title: 'Team' });
+  assert.strictEqual(re.bindingFor('telegram', '7'), null);
+  assert.strictEqual(re.wasBound('telegram', '7'), true);
+
+  const mode = fs.statSync(file).mode & 0o777;
+  assert.strictEqual(mode, 0o600);
+});
+
+test('the file never contains a raw secret', () => {
+  const file = tmpFile();
+  const store = createStore(file);
+  const { id, secret } = store.createSession({ owner: 'max', title: 'work' });
+  store.createLink(id, 'dm');
+  store.bind('telegram', '1', id, { kind: 'dm', title: 'Max' });
+  const content = fs.readFileSync(file, 'utf8');
+  assert.ok(content.includes(id));
+  assert.ok(!content.includes(secret));
+});
+
+test('wasBound is true after unbind', () => {
+  const store = createStore(tmpFile());
+  const a = store.createSession({ owner: 'max', title: 'a' }).id;
+  assert.strictEqual(store.wasBound('telegram', '5'), false);
+  store.bind('telegram', '5', a, { kind: 'dm', title: 'Max' });
+  store.unbind('telegram', '5');
+  assert.strictEqual(store.bindingFor('telegram', '5'), null);
+  assert.deepStrictEqual(store.chatsOf(a), []);
+  assert.strictEqual(store.wasBound('telegram', '5'), true);
+  assert.strictEqual(store.wasBound('telegram', '6'), false);
+});
+
+const linkCount = (file) => Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).links).length;
+
+test('creating a link drops the session\'s used and expired group links', () => {
+  let t = 1_000_000;
+  const file = tmpFile();
+  const store = createStore(file, { now: () => t });
+  const { id } = store.createSession({ owner: 'max', title: 'work' });
+  const other = store.createSession({ owner: 'eve', title: 'x' }).id;
+  const used = store.createLink(id, 'group');
+  store.useLink(used, 'group');
+  const expired = store.createLink(id, 'group');
+  const othersUsed = store.createLink(other, 'group');
+  store.useLink(othersUsed, 'group');
+  t += 15 * 60 * 1000;
+  const fresh = store.createLink(id, 'group');
+  assert.deepStrictEqual(store.useLink(used, 'group'), { error: 'unknown' });
+  assert.deepStrictEqual(store.useLink(expired, 'group'), { error: 'unknown' });
+  assert.deepStrictEqual(store.useLink(othersUsed, 'group'), { error: 'used' });
+  assert.deepStrictEqual(store.useLink(fresh, 'group'), { sessionId: id });
+  assert.strictEqual(linkCount(file), 2);
+});
+
+test('a session keeps at most 5 unused group links, dropping the oldest', () => {
+  let t = 1_000_000;
+  const file = tmpFile();
+  const store = createStore(file, { now: () => t });
+  const { id } = store.createSession({ owner: 'max', title: 'work' });
+  const other = store.createSession({ owner: 'eve', title: 'x' }).id;
+  const othersGroup = store.createLink(other, 'group');
+  const groups = [];
+  for (let i = 0; i < 100; i++) {
+    t += 1;
+    groups.push(store.createLink(id, 'group'));
+  }
+  assert.strictEqual(linkCount(file), 5 + 1);
+  for (const code of groups.slice(0, 95)) assert.deepStrictEqual(store.useLink(code, 'group'), { error: 'unknown' });
+  for (const code of groups.slice(95)) assert.deepStrictEqual(store.useLink(code, 'group'), { sessionId: id });
+  assert.deepStrictEqual(store.useLink(othersGroup, 'group'), { sessionId: other });
+});
+
+test('a session has one direct-chat link: createLink returns it until it is revoked', () => {
+  let t = 1_000_000;
+  const file = tmpFile();
+  const store = createStore(file, { now: () => t });
+  const { id } = store.createSession({ owner: 'max', title: 'work' });
+  const other = store.createSession({ owner: 'eve', title: 'x' }).id;
+  const dm = store.createLink(id, 'dm');
+  const othersDm = store.createLink(other, 'dm');
+  assert.notStrictEqual(othersDm, dm);
+  for (let i = 0; i < 20; i++) {
+    t += 24 * 60 * 60 * 1000;
+    store.createLink(id, 'group');
+    assert.strictEqual(store.createLink(id, 'dm'), dm);
+  }
+  assert.deepStrictEqual(store.useLink(dm, 'dm'), { sessionId: id });
+  assert.strictEqual(createStore(file, { now: () => t }).createLink(id, 'dm'), dm, 'survives a reload');
+  store.revokeLinks(id, 'dm');
+  assert.deepStrictEqual(store.useLink(dm, 'dm'), { error: 'unknown' });
+  const fresh = store.createLink(id, 'dm');
+  assert.notStrictEqual(fresh, dm);
+  assert.strictEqual(store.createLink(id, 'dm'), fresh);
+  assert.deepStrictEqual(store.useLink(othersDm, 'dm'), { sessionId: other });
+});
+
+test('a binding can carry the guild id; bindingsOn lists one platform and survives reload', () => {
+  const file = tmpFile();
+  const store = createStore(file);
+  const a = store.createSession({ owner: 'max', title: 'a' }).id;
+  store.bind('discord', '11', a, { kind: 'group', title: 'Team #general', guildId: '10' });
+  store.bind('discord', '20', a, { kind: 'dm', title: 'Bob' });
+  store.bind('telegram', '-100', a, { kind: 'group', title: 'Team' });
+  // bindingFor keeps its shape.
+  assert.deepStrictEqual(store.bindingFor('discord', '11'), { sessionId: a, kind: 'group', title: 'Team #general' });
+  const want = [
+    { chatId: '11', sessionId: a, kind: 'group', title: 'Team #general', guildId: '10' },
+    { chatId: '20', sessionId: a, kind: 'dm', title: 'Bob', guildId: null },
+  ];
+  assert.deepStrictEqual(store.bindingsOn('discord'), want);
+  assert.deepStrictEqual(createStore(file).bindingsOn('discord'), want);
+  assert.strictEqual(store.bindingsOn('slack').length, 0);
+});
+
+test('slack teams are stored, listed, read back after reload and removed with their bindings', () => {
+  const file = tmpFile();
+  const store = createStore(file);
+  const a = store.createSession({ owner: 'max', title: 'a' }).id;
+  store.saveSlackTeam('T1', { name: 'Acme', botToken: 'xoxb-1', botUserId: 'UB1' });
+  store.saveSlackTeam('T2', { name: 'Beta', botToken: 'xoxb-2', botUserId: 'UB2' });
+  assert.deepStrictEqual(store.slackTeam('T1'), { name: 'Acme', botToken: 'xoxb-1', botUserId: 'UB1' });
+  assert.strictEqual(store.slackTeam('T3'), null);
+  assert.strictEqual(store.slackTeam('constructor'), null);
+  assert.deepStrictEqual(store.slackTeams().sort(), ['T1', 'T2']);
+  assert.deepStrictEqual(createStore(file).slackTeam('T2'), { name: 'Beta', botToken: 'xoxb-2', botUserId: 'UB2' });
+  assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
+
+  store.bind('slack', 'T1-C1', a, { kind: 'group', title: 'Acme #general' });
+  store.bind('slack', 'T1-D1', a, { kind: 'dm', title: 'Bob' });
+  store.bind('slack', 'T2-C1', a, { kind: 'group', title: 'Beta #general' });
+  store.bind('discord', 'T1-C9', a, { kind: 'group', title: 'not slack' });
+  const removed = store.removeSlackTeam('T1');
+  assert.deepStrictEqual(
+    removed.map((b) => b.chatId).sort(),
+    ['T1-C1', 'T1-D1'],
+  );
+  assert.deepStrictEqual(removed.find((b) => b.chatId === 'T1-C1'), {
+    chatId: 'T1-C1',
+    sessionId: a,
+    kind: 'group',
+    title: 'Acme #general',
+  });
+  assert.strictEqual(store.slackTeam('T1'), null);
+  assert.strictEqual(store.bindingFor('slack', 'T1-C1'), null);
+  assert.strictEqual(store.wasBound('slack', 'T1-C1'), true);
+  assert.ok(store.bindingFor('slack', 'T2-C1'));
+  assert.ok(store.bindingFor('discord', 'T1-C9'));
+  assert.deepStrictEqual(store.slackTeams(), ['T2']);
+  assert.deepStrictEqual(createStore(file).slackTeams(), ['T2']);
+  assert.deepStrictEqual(store.removeSlackTeam('T9'), []);
+});

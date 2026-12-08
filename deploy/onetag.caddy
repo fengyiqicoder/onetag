@@ -1,0 +1,25 @@
+# OneTag relay. The relay listens on loopback; Caddy must be the only proxy in front of it
+# (the relay rate-limits by the last X-Forwarded-For value, which is the one Caddy sets).
+bot.onetagai.com {
+	log {
+		output file /var/log/caddy/onetag.log {
+			roll_size 20mb
+			roll_keep 5
+		}
+		# No IPs and no headers in the access log (headers carry session secrets).
+		format filter {
+			wrap json
+			fields {
+				request>remote_ip delete
+				request>client_ip delete
+				request>headers delete
+			}
+		}
+	}
+	request_body {
+		max_size 128KB
+	}
+	reverse_proxy 127.0.0.1:8787 {
+		flush_interval -1
+	}
+}

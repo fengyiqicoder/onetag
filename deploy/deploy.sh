@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Deploy the relay: pack lib/ and package.json, upload in 1 MB parts, unpack to /opt/onetag.new,
-# swap it in (previous version kept as /opt/onetag.prev), install the systemd unit and the Caddy
+# swap it in (previous version kept as /opt/onetag.prev), copy site/ to /var/www/onetag, install the systemd unit and the Caddy
 # site file, restart onetag-relay, validate then reload Caddy.
 # The server is shared with other services: this script writes only /etc/caddy/sites/onetag.caddy,
 # never the main Caddyfile, never restarts Caddy (reload only), and touches no other service.
@@ -19,7 +19,7 @@ fi
 WORK=$(mktemp -d "${TMPDIR:-/tmp}/onetag-deploy.XXXXXX")
 trap 'rm -rf "$WORK"' EXIT
 TGZ="$WORK/onetag.tgz"; PARTS="$WORK/parts"; mkdir "$PARTS"
-COPYFILE_DISABLE=1 tar czf "$TGZ" -C "$HERE" package.json LICENSE lib deploy/onetag-relay.service deploy/onetag.caddy
+COPYFILE_DISABLE=1 tar czf "$TGZ" -C "$HERE" package.json LICENSE lib deploy/onetag-relay.service deploy/onetag.caddy site
 split -b 1m "$TGZ" "$PARTS/p."
 "${SSH[@]}" "$HOST" "rm -rf /root/onetag-parts && mkdir -p /root/onetag-parts" </dev/null
 for f in "$PARTS"/p.*; do
@@ -63,6 +63,13 @@ rm -f /root/onetag.tgz
 rm -rf /opt/onetag.prev
 if [ -d /opt/onetag ]; then mv /opt/onetag /opt/onetag.prev; fi
 mv /opt/onetag.new /opt/onetag
+# Landing page: static files only, swapped in as a whole.
+rm -rf /var/www/onetag.new
+cp -r /opt/onetag/site /var/www/onetag.new
+chmod -R a+rX /var/www/onetag.new
+rm -rf /var/www/onetag.prev
+if [ -d /var/www/onetag ]; then mv /var/www/onetag /var/www/onetag.prev; fi
+mv /var/www/onetag.new /var/www/onetag
 cp /opt/onetag/deploy/onetag-relay.service /etc/systemd/system/onetag-relay.service
 systemctl daemon-reload
 systemctl enable onetag-relay >/dev/null 2>&1
@@ -86,11 +93,13 @@ echo "relay /healthz: $health"
 # caddy validate (run here as root) opens log writers and would create the log file as root:root 0600;
 # the caddy user could then not open it, the reload would fail, and the next Caddy restart would take
 # down every site on this server. Create the file as the caddy user first.
-[ -e /var/log/caddy/onetag.log ] || install -o caddy -g caddy -m 600 /dev/null /var/log/caddy/onetag.log
-chown caddy:caddy /var/log/caddy/onetag.log
+for f in onetag.log onetag-site.log; do
+  [ -e /var/log/caddy/$f ] || install -o caddy -g caddy -m 600 /dev/null /var/log/caddy/$f
+  chown caddy:caddy /var/log/caddy/$f
+done
 cp /opt/onetag/deploy/onetag.caddy /etc/caddy/sites/onetag.caddy
 if caddy validate --config /etc/caddy/Caddyfile >/dev/null 2>&1; then
-  chown caddy:caddy /var/log/caddy/onetag.log
+  chown caddy:caddy /var/log/caddy/onetag.log /var/log/caddy/onetag-site.log
   if systemctl reload caddy; then
     echo "caddy reloaded"
   else

@@ -28,3 +28,46 @@ bot.onetagai.com {
 		flush_interval -1
 	}
 }
+
+# Landing page (static files from site/, served from /var/www/onetag).
+onetagai.com {
+	encode gzip
+	log {
+		output file /var/log/caddy/onetag-site.log {
+			roll_size 20mb
+			roll_keep 5
+		}
+		format filter {
+			wrap json
+			fields {
+				request>remote_ip delete
+				request>client_ip delete
+				request>headers delete
+			}
+		}
+	}
+	root * /var/www/onetag
+	# Clean URLs are the canonical ones: /cn.html -> /cn, /index.html -> /
+	@index path_regexp index ^/(.*/)?index\.html$
+	redir @index /{re.index.1} permanent
+	@html path_regexp html ^/(.+)\.html$
+	redir @html /{re.html.1} permanent
+	@static path /assets/* /style.css /favicon.svg
+	header @static Cache-Control "public, max-age=3600"
+	try_files {path} {path}.html
+	file_server
+	handle_errors {
+		@notfound expression {http.error.status_code} == 404
+		rewrite @notfound /404.html
+		file_server
+	}
+}
+
+www.onetagai.com {
+	redir https://onetagai.com{uri} permanent
+}
+
+# Hosts of the retired "AI for static pages" service: everything goes to the landing page.
+sum.onetagai.com, talk.onetagai.com, cn.onetagai.com, p.onetagai.com, htmlai.000ooo.ooo {
+	redir https://onetagai.com/ 302
+}

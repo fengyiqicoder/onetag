@@ -12,6 +12,14 @@ Today someone in your group asks you a question, you paste it into your agent, a
 
 You need Node.js 20 or later and a Claude Code session.
 
+The short way, on Telegram and Slack:
+
+1. Add the bot to your group or channel (`@OneTagAiBot` on Telegram; on Slack, [add OneTagAi to your workspace](https://bot.onetagai.com/slack/install) and `/invite @OneTagAi`). It posts a connect code.
+2. Tell your Claude Code session to run `npx -y onetagai connect <code>`.
+3. Anyone in the chat @mentions the bot, and your session answers.
+
+On Discord, or to let someone message the session directly, start from the session instead:
+
 1. In your running Claude Code session, ask it to run:
 
    ```

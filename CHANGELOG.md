@@ -2,6 +2,10 @@
 
 Versions are the npm package `onetagai`. Changes to the shared relay at bot.onetagai.com reach everyone at once and are listed under the date they went live.
 
+## Relay, unreleased
+
+- A bot message is retried up to two more times when the relay could not connect to the platform, or the platform answered with a server error.
+
 ## Relay, 2026-12-09
 
 - The bot answers in Simplified Chinese to people and chats set to Chinese: the sender's language on Telegram, the user's language on Slack, the server's language on Discord. Everyone else gets English, as before.

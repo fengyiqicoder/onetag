@@ -1114,3 +1114,100 @@ test('a sender without language_code gets the chat\'s stored language', async (t
   await c.handle(c.message('/help', { chat: BOB_DM }));
   assert.strictEqual(c.texts()[2], HELP_TEXT);
 });
+
+// A fetch that makes the first sendMessage calls fail as `failures` says
+// ('refused': the connection could not be made; 'broken': it broke after the
+// request went out; a number: that HTTP status), then passes calls through.
+function flakySend(failures, method = 'sendMessage') {
+  const f = async (url, init) => {
+    if (String(url).endsWith(`/${method}`) && failures.length) {
+      const how = failures.shift();
+      f.failed++;
+      if (how === 'refused') {
+        throw new TypeError('fetch failed', { cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) });
+      }
+      if (how === 'broken') {
+        throw new TypeError('fetch failed', { cause: Object.assign(new Error('other side closed'), { code: 'UND_ERR_SOCKET' }) });
+      }
+      if (how < 500) {
+        return Response.json({ ok: false, error_code: how, description: 'Bad Request: chat not found' }, { status: how });
+      }
+      return new Response('<html>Bad Gateway</html>', { status: how, headers: { 'content-type': 'text/html' } });
+    }
+    return globalThis.fetch(url, init);
+  };
+  f.failed = 0;
+  return f;
+}
+
+async function retrySetup(t, failures, method) {
+  const slept = [];
+  const fetch = flakySend(failures, method);
+  const c = await setup(t, { options: { fetch, sleep: async (ms) => slept.push(ms) } });
+  const retryLogs = () => c.logs.map((a) => a.join(' ')).filter((l) => /retrying in|gave up/.test(l));
+  return { c, fetch, slept, retryLogs };
+}
+
+test('a send whose connection could not be made is sent again and delivered once', async (t) => {
+  const { c, slept, retryLogs } = await retrySetup(t, ['refused']);
+  const result = await c.tg.send({ chatId: '-100', replyTo: 42, text: 'hello' });
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(c.fake.sent.length, 1);
+  assert.strictEqual(c.fake.sent[0].text, 'hello');
+  assert.deepStrictEqual(slept, [300]);
+  assert.deepStrictEqual(retryLogs(), ['telegram sendMessage failed (fetch failed (ECONNREFUSED)), retrying in 300 ms']);
+});
+
+test('a send that gets a 5xx twice is sent a third time after 300 ms and 1 s', async (t) => {
+  const { c, slept } = await retrySetup(t, [502, 503]);
+  const result = await c.tg.send({ chatId: '-100', text: 'hello' });
+  assert.strictEqual(result.ok, true);
+  assert.strictEqual(c.fake.sent.length, 1);
+  assert.deepStrictEqual(slept, [300, 1000]);
+});
+
+test('a send gives up after 3 attempts and fails as before', async (t) => {
+  const { c, fetch, slept, retryLogs } = await retrySetup(t, ['refused', 500, 'refused']);
+  assert.deepStrictEqual(await c.tg.send({ chatId: '-100', text: 'hello' }), { ok: false, messageIds: [] });
+  assert.strictEqual(fetch.failed, 3);
+  assert.strictEqual(c.fake.sent.length, 0);
+  assert.deepStrictEqual(slept, [300, 1000]);
+  assert.strictEqual(retryLogs().at(-1), 'telegram sendMessage gave up after 3 attempts');
+  assert.deepStrictEqual(c.logs.at(-1), ['telegram send failed:', 'fetch failed (ECONNREFUSED)']);
+});
+
+test('a send is not retried after a 4xx or a connection that broke once the request was out', async (t) => {
+  const { c, fetch, slept } = await retrySetup(t, ['broken', 400]);
+  assert.deepStrictEqual(await c.tg.send({ chatId: '-100', text: 'a' }), { ok: false, messageIds: [] });
+  assert.deepStrictEqual(c.logs.at(-1), ['telegram send failed:', 'fetch failed (UND_ERR_SOCKET)']);
+  assert.deepStrictEqual(await c.tg.send({ chatId: '-100', text: 'b' }), { ok: false, messageIds: [] });
+  assert.deepStrictEqual(c.logs.at(-1), ['telegram send failed:', 'telegram sendMessage failed: 400 Bad Request: chat not found']);
+  c.fake.failSend = () => true; // HTTP 200 with ok: false, error_code 429
+  assert.deepStrictEqual(await c.tg.send({ chatId: '-100', text: 'c' }), { ok: false, messageIds: [] });
+  assert.strictEqual(fetch.failed, 2);
+  assert.deepStrictEqual(slept, []);
+  assert.strictEqual(c.fake.sent.length, 0);
+});
+
+test('a reaction is not retried after a 5xx or a refused connection', async (t) => {
+  const { c, fetch, slept } = await retrySetup(t, ['refused', 502], 'setMessageReaction');
+  await c.bindGroup();
+  await c.hub.poll(c.sid, 0, 0, { idleSec: 600 });
+  await c.handle(c.mention(`@${BOT} one`));
+  await c.handle(c.mention(`@${BOT} two`));
+  await c.tg.idle();
+  assert.strictEqual(fetch.failed, 2);
+  assert.strictEqual(c.fake.reactions.length, 0);
+  assert.deepStrictEqual(slept, []);
+});
+
+test('a send is not tried again once the relay is stopping', async (t) => {
+  const fetch = flakySend([503, 503, 503]);
+  const c = await setup(t, { options: { fetch, sleep: () => new Promise(() => {}) } });
+  const pending = c.tg.send({ chatId: '-100', text: 'hello' });
+  while (!c.logs.some((a) => /retrying in/.test(a.join(' ')))) await new Promise((r) => setTimeout(r, 5));
+  await c.tg.stop();
+  assert.deepStrictEqual(await pending, { ok: false, messageIds: [] });
+  assert.strictEqual(fetch.failed, 1);
+  assert.ok(c.logs.some((a) => a.join(' ') === 'telegram sendMessage gave up after 1 attempts: stopping'));
+});

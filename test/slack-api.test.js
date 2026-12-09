@@ -85,7 +85,7 @@ test('a Retry-After over 60 s fails at once, and retries 0 fails at the first 42
   assert.deepStrictEqual(slept, []);
 });
 
-test('a POST that writes is never retried after a network error or a 5xx; a read is retried once', async (t) => {
+test('a write is never retried once its connection broke after the request went out; a read is retried once', async (t) => {
   let hits = 0;
   const server = http.createServer((req, res) => {
     hits++;
@@ -109,4 +109,100 @@ test('a POST that writes is never retried after a network error or a 5xx; a read
   await assert.rejects(api.call('users.info', { user: 'U1' }, { token: TOKEN }), (err) => err.status === 500);
   assert.strictEqual(hits, 3);
   assert.deepStrictEqual(slept, [1000]);
+});
+
+test('chat.postMessage whose connection could not be made is sent again, once delivered', async (t) => {
+  const { fake } = await setup(t);
+  let calls = 0;
+  const logs = [];
+  const slept = [];
+  const api = createSlackApi({
+    apiBase: fake.url + '/api',
+    sleep: async (ms) => slept.push(ms),
+    log: (...a) => logs.push(a.join(' ')),
+    fetch: async (...args) => {
+      if (++calls === 1) {
+        throw new TypeError('fetch failed', { cause: Object.assign(new Error('getaddrinfo EAI_AGAIN'), { code: 'EAI_AGAIN' }) });
+      }
+      return globalThis.fetch(...args);
+    },
+  });
+  const res = await api.call('chat.postMessage', { channel: 'C1', markdown_text: 'hi' }, { token: TOKEN });
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(fake.callsTo('chat.postMessage').length, 1);
+  assert.deepStrictEqual(slept, [300]);
+  assert.deepStrictEqual(logs, ['slack: chat.postMessage failed (fetch failed (EAI_AGAIN)), retrying in 300 ms']);
+});
+
+test('chat.postMessage that gets a 5xx twice is sent a third time after 300 ms and 1 s', async (t) => {
+  const { fake, api, slept } = await setup(t);
+  let n = 0;
+  fake.respond('chat.postMessage', () => (++n <= 2 ? { status: 503, body: { ok: false } } : { status: 200, body: { ok: true, ts: '1.2' } }));
+  const res = await api.call('chat.postMessage', { channel: 'C1', markdown_text: 'hi' }, { token: TOKEN });
+  assert.strictEqual(res.ts, '1.2');
+  assert.strictEqual(n, 3);
+  assert.deepStrictEqual(slept, [300, 1000]);
+});
+
+test('chat.postMessage gives up after 3 attempts with the error it had before; a 4xx is not retried', async (t) => {
+  const { fake, api, slept, logs } = await setup(t);
+  let n = 0;
+  fake.respond('chat.postMessage', () => (++n, { status: 500, body: { ok: false } }));
+  await assert.rejects(api.call('chat.postMessage', { channel: 'C1' }, { token: TOKEN }), (err) => err.status === 500);
+  assert.strictEqual(n, 3);
+  assert.deepStrictEqual(slept, [300, 1000]);
+  assert.ok(logs.includes('slack: chat.postMessage gave up after 3 attempts'));
+
+  n = 0;
+  slept.length = 0;
+  fake.respond('chat.postMessage', () => (++n, { status: 400, body: { ok: false, error: 'invalid_arguments' } }));
+  await assert.rejects(api.call('chat.postMessage', { channel: 'C1' }, { token: TOKEN }), (err) => err.status === 400);
+  assert.strictEqual(n, 1);
+  assert.deepStrictEqual(slept, []);
+});
+
+test('reactions.add and oauth.v2.access are not retried after a 5xx or a refused connection', async (t) => {
+  const { fake, api, slept } = await setup(t);
+  let n = 0;
+  fake.respond('reactions.add', () => (++n, { status: 503, body: { ok: false } }));
+  await assert.rejects(api.call('reactions.add', { channel: 'C1', timestamp: '1.2', name: 'eyes' }, { token: TOKEN }), (err) => err.status === 503);
+  fake.respond('oauth.v2.access', () => (++n, { status: 502, body: { ok: false } }));
+  await assert.rejects(api.call('oauth.v2.access', { code: 'c' }, { form: true }), (err) => err.status === 502);
+  assert.strictEqual(n, 2);
+  assert.deepStrictEqual(slept, []);
+
+  let calls = 0;
+  const refused = createSlackApi({
+    sleep: async (ms) => slept.push(ms),
+    log: () => {},
+    fetch: async () => {
+      calls++;
+      throw new TypeError('fetch failed', { cause: Object.assign(new Error('refused'), { code: 'ECONNREFUSED' }) });
+    },
+  });
+  await assert.rejects(refused.call('reactions.add', { channel: 'C1' }, { token: TOKEN }));
+  await assert.rejects(refused.call('oauth.v2.access', { code: 'c' }, { form: true }));
+  assert.strictEqual(calls, 2);
+  assert.deepStrictEqual(slept, []);
+});
+
+test('chat.postMessage is not tried again once the relay is stopping', async (t) => {
+  const { fake } = await setup(t);
+  let n = 0;
+  fake.respond('chat.postMessage', () => (++n, { status: 503, body: { ok: false } }));
+  const logs = [];
+  const ac = new AbortController();
+  const api = createSlackApi({
+    apiBase: fake.url + '/api',
+    sleep: () => new Promise(() => {}), // a pause that only the stop ends
+    log: (...a) => logs.push(a.join(' ')),
+  });
+  const p = api.call('chat.postMessage', { channel: 'C1' }, { token: TOKEN, signal: ac.signal });
+  while (!logs.length) await new Promise((r) => setTimeout(r, 5));
+  ac.abort();
+  await assert.rejects(p, (err) => err.status === 503);
+  assert.strictEqual(n, 1);
+  assert.strictEqual(logs.at(-1), 'slack: chat.postMessage gave up after 1 attempts: stopping');
+  await assert.rejects(api.call('chat.postMessage', { channel: 'C1' }, { token: TOKEN, signal: ac.signal }), (err) => err.status === 503);
+  assert.strictEqual(n, 2, 'no retry after stop');
 });

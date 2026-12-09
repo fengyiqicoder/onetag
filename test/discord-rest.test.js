@@ -314,6 +314,117 @@ test('a 5xx on POST is still retried once', async (t) => {
   assert.deepStrictEqual(sleeps, [1000]);
 });
 
+function refusedFetch(failures, ok) {
+  const f = async (...args) => {
+    f.calls++;
+    if (f.calls <= failures) {
+      throw new TypeError('fetch failed', { cause: Object.assign(new Error('connect ECONNREFUSED'), { code: 'ECONNREFUSED' }) });
+    }
+    return ok(...args);
+  };
+  f.calls = 0;
+  return f;
+}
+
+const SEND = { body: {}, retrySend: true };
+
+test('a message send whose connection could not be made is sent again, once delivered', async () => {
+  const sleeps = [];
+  const logs = [];
+  const fetch = refusedFetch(1, () => Response.json({ id: '7' }));
+  const rest = createDiscordRest({ token: TOKEN, fetch, sleep: async (ms) => sleeps.push(ms), log: (...a) => logs.push(a.join(' ')) });
+  assert.deepStrictEqual(await rest.request('POST', '/channels/1/messages', SEND), { id: '7' });
+  assert.strictEqual(fetch.calls, 2);
+  assert.deepStrictEqual(sleeps, [300]);
+  assert.deepStrictEqual(logs, ['discord: POST /channels/1/messages failed (fetch failed (ECONNREFUSED)), retrying in 300 ms']);
+});
+
+test('a message send that gets a 5xx twice is sent a third time after 300 ms and 1 s', async (t) => {
+  const { fake, rest, sleeps } = await setup(t);
+  let n = 0;
+  fake.respond('POST /channels/:id/messages', () => (++n <= 2 ? { status: 502, body: { message: 'x' } } : { body: { id: '1' } }));
+  assert.deepStrictEqual(await rest.request('POST', '/channels/1/messages', SEND), { id: '1' });
+  assert.strictEqual(fake.calls.length, 3);
+  assert.deepStrictEqual(sleeps, [300, 1000]);
+});
+
+test('a message send gives up after 3 attempts with the error it had before', async (t) => {
+  const { fake, rest, sleeps, logs } = await setup(t);
+  fake.respond('POST /channels/:id/messages', () => ({ status: 500, body: { message: 'Internal', code: 0 } }));
+  await assert.rejects(rest.request('POST', '/channels/1/messages', SEND), (err) => {
+    assert.strictEqual(err.name, 'DiscordError');
+    assert.strictEqual(err.status, 500);
+    assert.strictEqual(err.message, 'discord POST /channels/1/messages failed: 500 (0) Internal');
+    return true;
+  });
+  assert.strictEqual(fake.calls.length, 3);
+  assert.deepStrictEqual(sleeps, [300, 1000]);
+  assert.strictEqual(logs.at(-1), 'discord: POST /channels/1/messages gave up after 3 attempts');
+
+  const fetch = refusedFetch(5, () => Response.json({ id: '7' }));
+  const quiet = createDiscordRest({ token: TOKEN, fetch, sleep: async () => {}, log: () => {} });
+  await assert.rejects(quiet.request('POST', '/channels/1/messages', SEND), (err) => {
+    assert.strictEqual(err.name, 'DiscordError');
+    assert.strictEqual(err.status, 0);
+    assert.strictEqual(err.message, 'discord POST /channels/1/messages failed: fetch failed');
+    assert.ok(err.cause instanceof TypeError);
+    return true;
+  });
+  assert.strictEqual(fetch.calls, 3);
+});
+
+test('a 4xx on a message send is not retried', async (t) => {
+  const { fake, rest, sleeps } = await setup(t);
+  fake.respond('POST /channels/:id/messages', () => ({ status: 403, body: { message: 'Missing Access', code: 50001 } }));
+  await assert.rejects(rest.request('POST', '/channels/1/messages', SEND), (err) => err.status === 403);
+  assert.strictEqual(fake.calls.length, 1);
+  assert.deepStrictEqual(sleeps, []);
+});
+
+test('other POSTs and PATCHes, and a quick send, keep their old behaviour', async (t) => {
+  for (const [method, path, opts] of [
+    ['POST', '/users/@me/channels', { body: {} }],
+    ['PATCH', '/channels/1/messages/2', { body: {} }],
+    ['POST', '/channels/1/messages', { body: {} }],
+    ['POST', '/channels/1/messages', { ...SEND, quick: true }],
+  ]) {
+    const sleeps = [];
+    const fetch = refusedFetch(5, () => Response.json({}));
+    const rest = createDiscordRest({ token: TOKEN, fetch, sleep: async (ms) => sleeps.push(ms), log: () => {} });
+    await assert.rejects(rest.request(method, path, opts), (err) => err.status === 0);
+    assert.strictEqual(fetch.calls, 1, `${method} ${path} refused`);
+    assert.deepStrictEqual(sleeps, [], `${method} ${path} refused`);
+  }
+  const { fake, rest, sleeps } = await setup(t);
+  fake.respond('POST /users/@me/channels', () => ({ status: 503, body: { message: 'x' } }));
+  await assert.rejects(rest.request('POST', '/users/@me/channels', { body: {} }), (err) => err.status === 503);
+  assert.strictEqual(fake.calls.length, 2, 'a 5xx on another POST: one retry after 1 s, as before');
+  assert.deepStrictEqual(sleeps, [1000]);
+  fake.respond('POST /channels/:id/messages', () => ({ status: 503, body: { message: 'x' } }));
+  await assert.rejects(rest.request('POST', '/channels/1/messages', { ...SEND, quick: true }), (err) => err.status === 503);
+  assert.strictEqual(fake.calls.length, 3, 'a quick send is never retried');
+});
+
+test('a message send is not tried again once the relay is stopping', async () => {
+  const ac = new AbortController();
+  const logs = [];
+  const fetch = refusedFetch(5, () => Response.json({ id: '7' }));
+  const rest = createDiscordRest({
+    token: TOKEN,
+    fetch,
+    sleep: () => new Promise(() => {}), // a pause that only the stop ends
+    log: (...a) => logs.push(a.join(' ')),
+  });
+  const p = rest.request('POST', '/channels/1/messages', { ...SEND, signal: ac.signal });
+  await new Promise((r) => setImmediate(r));
+  ac.abort();
+  await assert.rejects(p, (err) => err.status === 0);
+  assert.strictEqual(fetch.calls, 1);
+  assert.strictEqual(logs.at(-1), 'discord: POST /channels/1/messages gave up after 1 attempts: stopping');
+  await assert.rejects(rest.request('POST', '/channels/1/messages', { ...SEND, signal: ac.signal }));
+  assert.strictEqual(fetch.calls, 2, 'no retry after stop');
+});
+
 test('a missing or empty credential throws before anything is sent', async () => {
   let calls = 0;
   const fetch = async () => {

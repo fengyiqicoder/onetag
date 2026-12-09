@@ -1199,3 +1199,14 @@ test('a guild without preferred_locale gets English', async (t) => {
   await c.handle(c.mention(`<@${APP_ID}> hi`));
   assert.deepStrictEqual(c.texts(), [NOT_CONNECTED]);
 });
+
+test('a bot message that gets a 5xx is sent again by the send path; it is delivered once', async (t) => {
+  const c = await setup(t);
+  let n = 0;
+  c.fake.respond('POST /channels/:id/messages', () =>
+    ++n <= 2 ? { status: 502, body: { message: 'Bad Gateway' } } : { status: 200, body: { id: '1300000000000000900' } },
+  );
+  const res = await c.dc.send({ chatId: CHANNEL, replyTo: null, text: 'hi' });
+  assert.deepStrictEqual(res, { ok: true, messageIds: ['1300000000000000900'] });
+  assert.strictEqual(n, 3);
+});

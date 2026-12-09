@@ -1040,3 +1040,61 @@ test('an oversized events body gets 413 with connection: close', async (t) => {
   assert.strictEqual(res.headers.connection, 'close');
   res.resume();
 });
+
+// ---- language ------------------------------------------------------------------
+
+const { textsFor } = require('../lib/relay/texts');
+const ZH = textsFor('zh-Hans');
+const TW = textsFor('zh-Hant');
+
+test('a zh-CN user gets the Chinese not-connected text; the announce after the claim follows the channel', async (t) => {
+  const c = await setup(t);
+  c.fake.users[`${T1.id}:${BOB}`].locale = 'zh-CN';
+  await c.say(`<@${T1.bot}> hello?`);
+  const [posted] = c.postedTo(T1);
+  const code = CODE.exec(posted.markdown_text)[1];
+  assert.strictEqual(posted.markdown_text, ZH.SLACK_TEXT.notConnected(code));
+  // The locale comes with the name: users.info asked for it, and it is cached.
+  const calls = c.fake.callsTo('users.info');
+  assert.strictEqual(calls.length, 1);
+  assert.strictEqual(String(calls[0].body.include_locale), 'true');
+  assert.strictEqual(c.store.chatLang('slack', `${T1.id}-${C}`), 'zh-Hans');
+  const res = await fetch(`${c.url}/v1/sessions/${c.sid}/claims`, {
+    method: 'POST',
+    headers: { authorization: `Bearer ${c.secret}`, 'content-type': 'application/json' },
+    body: JSON.stringify({ code }),
+  });
+  assert.strictEqual(res.status, 200);
+  await c.slack.idle();
+  const session = c.store.getSession(c.sid);
+  assert.strictEqual(c.postedTo(T1)[1].markdown_text, ZH.SLACK_TEXT.announce(session, 'OneTagAi'));
+  // Replies to a person follow that person: Carol has no locale.
+  c.clock.t += 61 * 1000;
+  await c.say(`<@${T1.bot}> question`, { user: CAROL });
+  assert.strictEqual(c.postedTo(T1)[2].markdown_text, OFFLINE);
+  await c.say(`<@${T1.bot}> question`);
+  assert.strictEqual(c.fake.callsTo('users.info').length, 2, 'no extra lookups');
+});
+
+test('the join text uses the inviter\'s locale; a user without a locale gets English', async (t) => {
+  const c = await setup(t);
+  c.fake.users[`${T1.id}:${BOB}`].locale = 'zh-TW';
+  await c.post(T1, { type: 'member_joined_channel', user: T1.bot, inviter: BOB, channel: C, channel_type: 'C', team: T1.id });
+  const code = CODE.exec(c.postedTo(T1)[0].markdown_text)[1];
+  assert.strictEqual(c.postedTo(T1)[0].markdown_text, TW.SLACK_TEXT.joined(code));
+  assert.strictEqual(c.store.chatLang('slack', `${T1.id}-${C}`), 'zh-Hant');
+  await c.post(T2, { type: 'member_joined_channel', user: T2.bot, inviter: CAROL, channel: C, channel_type: 'C', team: T2.id });
+  assert.strictEqual(c.postedTo(T2)[0].markdown_text, JOINED(CODE.exec(c.postedTo(T2)[0].markdown_text)[1]));
+  // Leaving the channel forgets its language.
+  await c.post(T1, { type: 'channel_left', channel: C });
+  assert.strictEqual(c.store.chatLang('slack', `${T1.id}-${C}`), 'en');
+});
+
+test('a join without an inviter uses the channel\'s stored language', async (t) => {
+  const c = await setup(t);
+  c.store.setChatLang('slack', `${T1.id}-${C}`, 'zh-Hans');
+  await c.post(T1, { type: 'member_joined_channel', user: T1.bot, channel: C, channel_type: 'C', team: T1.id });
+  const text = c.postedTo(T1)[0].markdown_text;
+  assert.strictEqual(text, ZH.SLACK_TEXT.joined(CODE.exec(text)[1]));
+  assert.strictEqual(c.fake.callsTo('users.info').length, 0);
+});

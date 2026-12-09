@@ -1075,11 +1075,11 @@ test('a binding whose channel left the cache is still unbound when its guild is 
   assert.strictEqual(c.store.bindingFor('discord', CHANNEL), null);
 });
 
-test('the guild cache keeps only the name and the bot role id', async (t) => {
+test('the guild cache keeps only the name, the bot role id and the preferred locale', async (t) => {
   const c = await setup(t);
-  assert.deepStrictEqual(c.dc.cacheView().guilds.get(GUILD), { name: 'Team', roleId: ROLE_BOT });
-  await c.handle({ id: GUILD, name: 'Team 2', roles: [], members: [], description: 'x' }, 'GUILD_UPDATE');
-  assert.deepStrictEqual(c.dc.cacheView().guilds.get(GUILD), { name: 'Team 2', roleId: ROLE_BOT });
+  assert.deepStrictEqual(c.dc.cacheView().guilds.get(GUILD), { name: 'Team', roleId: ROLE_BOT, locale: null });
+  await c.handle({ id: GUILD, name: 'Team 2', roles: [], members: [], description: 'x', preferred_locale: 'de' }, 'GUILD_UPDATE');
+  assert.deepStrictEqual(c.dc.cacheView().guilds.get(GUILD), { name: 'Team 2', roleId: ROLE_BOT, locale: 'de' });
 });
 
 const G2 = '1300000000000000060';
@@ -1170,4 +1170,33 @@ test('the READY wait timer is cleared when every guild arrives', async (t) => {
   await c.guildCreate();
   assert.strictEqual(ft.timers.at(-1).cleared, true);
   assert.deepStrictEqual(c.bound(), [CHANNEL, LEGACY_CH, DM2]);
+});
+
+// ---- language ------------------------------------------------------------------
+
+const { textsFor } = require('../lib/relay/texts');
+const TW = textsFor('zh-Hant');
+const ZH = textsFor('zh-Hans');
+
+test('a guild whose preferred_locale is zh-TW gets Traditional Chinese; GUILD_UPDATE changes it; DMs stay English', async (t) => {
+  const c = await setup(t);
+  await c.handle({ id: GUILD, name: 'Team', preferred_locale: 'zh-TW' }, 'GUILD_UPDATE');
+  await c.handle(c.mention(`<@${APP_ID}> hi`));
+  assert.deepStrictEqual(c.texts(), [TW.DISCORD_TEXT.notConnected]);
+  await c.handle(c.mention(`<@${APP_ID}> hi`, { channel: THREAD }));
+  assert.strictEqual(c.texts()[1], TW.DISCORD_TEXT.threads);
+  await c.handle({ id: GUILD, name: 'Team', preferred_locale: 'zh-CN' }, 'GUILD_UPDATE');
+  await c.bindGroup(CHANNEL_B);
+  const session = c.store.getSession(c.sid);
+  assert.strictEqual(c.texts()[2], ZH.DISCORD_TEXT.announce(session, 'OneTagAi'));
+  await c.handle(c.mention(`<@${APP_ID}> question`, { channel: CHANNEL_B }));
+  assert.strictEqual(c.texts()[3], ZH.TEXT.offline(session));
+  await c.handle(c.message('hello?', { dm: true }));
+  assert.strictEqual(c.texts()[4], NO_CODE);
+});
+
+test('a guild without preferred_locale gets English', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.mention(`<@${APP_ID}> hi`));
+  assert.deepStrictEqual(c.texts(), [NOT_CONNECTED]);
 });

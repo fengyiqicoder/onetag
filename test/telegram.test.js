@@ -1022,3 +1022,96 @@ test('/disconnect in a direct chat ends that chat\'s connection; unbound it says
   assert.deepStrictEqual((await c.events()).map((e) => e.type), ['unbound']);
   assert.deepStrictEqual(c.fake.memberCalls, []);
 });
+
+// ---- language ------------------------------------------------------------------
+
+const { textsFor } = require('../lib/relay/texts');
+const ZH = textsFor('zh-Hans').TEXT;
+const TW = textsFor('zh-Hant').TEXT;
+
+test('/help and the connect code follow the sender\'s language_code', async (t) => {
+  const c = await setup(t);
+  const as = (code) => ({ ...BOB, language_code: code });
+  await c.handle(c.message('/help', { chat: BOB_DM, from: as('zh-hans') }));
+  await c.handle(c.message('/help', { chat: BOB_DM, from: as('zh-TW') }));
+  await c.handle(c.message('/help', { chat: BOB_DM, from: as('de') }));
+  assert.deepStrictEqual(c.texts(), [ZH.help(BOT), TW.help(BOT), HELP_TEXT]);
+
+  c.fake.members.set('-100:1', 'administrator');
+  await c.handle(c.message('/connect', { from: as('zh-hans') }));
+  const code = codeIn(c.texts()[3]);
+  assert.strictEqual(c.texts()[3], ZH.connectCode(code, BOT));
+  c.clock.t += 61 * 1000;
+  await c.handle(c.message('/connect', { from: as('zh-TW') }));
+  assert.strictEqual(c.texts()[4], TW.connectCode(code, BOT));
+  c.clock.t += 61 * 1000;
+  await c.handle(c.message('/connect', { from: as('de') }));
+  assert.strictEqual(c.texts()[5], CODE_TEXT(code));
+});
+
+test('the join text uses the language of the person who added the bot, and the chat remembers it', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.member('left', 'member', GROUP, { ...BOB, language_code: 'zh-hant' }));
+  const code = codeIn(c.texts()[0]);
+  assert.deepStrictEqual(c.texts(), [TW.joined(code, BOT)]);
+  assert.strictEqual(c.store.chatLang('telegram', '-100'), 'zh-Hant');
+  // The announce after a claim has no person behind it: the chat's language.
+  c.tg.announce({ id: '-100', kind: 'group', title: 'Team' }, c.store.getSession(c.sid));
+  await c.tg.idle();
+  assert.strictEqual(c.texts()[1], TW.announce({ owner: 'Ann', title: 'billing bug' }, BOT));
+});
+
+test('announce uses the language remembered from the last code text; an unknown chat gets English', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.member('left', 'member'));
+  await c.handle(c.mention(`@${BOT} hi`, { from: { ...BOB, language_code: 'zh-CN' } }));
+  assert.strictEqual(c.texts()[1], ZH.notConnected(codeIn(c.texts()[1]), BOT));
+  assert.strictEqual(c.store.chatLang('telegram', '-100'), 'zh-Hans');
+  const session = c.store.getSession(c.sid);
+  c.tg.announce({ id: '-100', kind: 'group', title: 'Team' }, session);
+  c.tg.announce({ id: '-555', kind: 'group', title: 'Other' }, session);
+  await c.tg.idle();
+  const byChat = Object.fromEntries(c.fake.sent.slice(2).map((m) => [m.chat_id, m.text]));
+  assert.deepStrictEqual(byChat, { '-100': ZH.announce(session, BOT), '-555': ANNOUNCE });
+  // Leaving forgets it.
+  await c.handle(c.member('member', 'left'));
+  assert.strictEqual(c.store.chatLang('telegram', '-100'), 'en');
+});
+
+test('a supergroup migration moves the chat language', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.member('left', 'member', GROUP, { ...BOB, language_code: 'zh' }));
+  await c.handle(c.message(undefined, { chat: { id: -1009, type: 'supergroup', title: 'Team' }, extra: { migrate_from_chat_id: -100 } }));
+  assert.strictEqual(c.store.chatLang('telegram', '-100'), 'en');
+  assert.strictEqual(c.store.chatLang('telegram', '-1009'), 'zh-Hans');
+});
+
+test('replies to a person in a bound chat use that person\'s language', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.handle(c.mention(`@${BOT} hi`, { from: { ...ANNA, language_code: 'zh-tw' } }));
+  const session = c.store.getSession(c.sid);
+  assert.strictEqual(c.texts()[1], TW.offline(session));
+});
+
+test('an adder without language_code keeps the chat\'s stored language for the join text', async (t) => {
+  const c = await setup(t);
+  c.store.setChatLang('telegram', '-100', 'zh-Hant');
+  await c.handle(c.member('left', 'member'));
+  const code = codeIn(c.texts()[0]);
+  assert.deepStrictEqual(c.texts(), [TW.joined(code, BOT)]);
+  assert.strictEqual(c.store.chatLang('telegram', '-100'), 'zh-Hant');
+});
+
+test('a sender without language_code gets the chat\'s stored language', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.member('left', 'member'));
+  c.store.setChatLang('telegram', '-100', 'zh-Hans');
+  c.clock.t += 61 * 1000;
+  await c.handle(c.message('/connect'));
+  const text = c.texts()[1];
+  assert.strictEqual(text, ZH.connectCode(codeIn(text), BOT));
+  // In a direct chat nothing is stored: English.
+  await c.handle(c.message('/help', { chat: BOB_DM }));
+  assert.strictEqual(c.texts()[2], HELP_TEXT);
+});

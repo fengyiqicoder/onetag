@@ -315,6 +315,11 @@ test('slack teams are stored, listed, read back after reload and removed with th
   assert.deepStrictEqual(store.slackTeams(), ['T2']);
   assert.deepStrictEqual(createStore(file).slackTeams(), ['T2']);
   assert.deepStrictEqual(store.removeSlackTeam('T9'), []);
+  store.setChatLang('slack', 'T2-C1', 'zh-Hans');
+  store.setChatLang('slack', 'T3-C1', 'zh-Hans');
+  store.removeSlackTeam('T2');
+  assert.strictEqual(store.chatLang('slack', 'T2-C1'), 'en');
+  assert.strictEqual(createStore(file).chatLang('slack', 'T3-C1'), 'zh-Hans');
 });
 
 test('the user who added the bot to a chat is stored as an id only, survives reload and can be forgotten', () => {
@@ -345,4 +350,40 @@ test('an adder record moves to a new chat id (Telegram supergroup migration)', (
   assert.strictEqual(createStore(file).adderOf('telegram', '-1009'), '42');
   store.moveAdder('telegram', '-100', '-1009'); // already moved: no-op
   assert.strictEqual(store.adderOf('telegram', '-1009'), '42');
+});
+
+test('a chat language is remembered per chat, survives reload, moves and can be forgotten', () => {
+  const file = tmpFile();
+  const store = createStore(file);
+  assert.strictEqual(store.chatLang('telegram', '-100'), 'en');
+  store.setChatLang('telegram', -100, 'zh-Hant');
+  assert.strictEqual(store.chatLang('telegram', '-100'), 'zh-Hant');
+  assert.strictEqual(store.chatLang('slack', '-100'), 'en');
+  assert.strictEqual(createStore(file).chatLang('telegram', '-100'), 'zh-Hant');
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).langs, { '["telegram","-100"]': 'zh-Hant' });
+  store.moveChatLang('telegram', -100, '-1009');
+  assert.strictEqual(store.chatLang('telegram', '-100'), 'en');
+  assert.strictEqual(store.chatLang('telegram', '-1009'), 'zh-Hant');
+  store.moveChatLang('telegram', '-100', '-1009'); // already moved: no-op
+  assert.strictEqual(store.chatLang('telegram', '-1009'), 'zh-Hant');
+  // English is the default, so it is not stored; anything unknown is not stored either.
+  store.setChatLang('telegram', '-1009', 'en');
+  assert.strictEqual(store.chatLang('telegram', '-1009'), 'en');
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).langs, {});
+  store.setChatLang('telegram', '-1', 'de');
+  assert.strictEqual(store.chatLang('telegram', '-1'), 'en');
+  store.setChatLang('telegram', '-1', 'zh-Hans');
+  store.forgetChatLang('telegram', '-1');
+  assert.strictEqual(createStore(file).chatLang('telegram', '-1'), 'en');
+  store.forgetChatLang('telegram', '-999'); // no-op
+});
+
+test('removing a Slack workspace skips a corrupt language key instead of throwing', () => {
+  const file = tmpFile();
+  fs.writeFileSync(file, JSON.stringify({ langs: { 'not json': 'zh-Hans', '["slack","T1-C1"]': 'zh-Hant', '["slack","T2-C1"]': 'zh-Hans' } }));
+  const store = createStore(file);
+  assert.deepStrictEqual(store.removeSlackTeam('T1'), []);
+  assert.strictEqual(store.chatLang('slack', 'T1-C1'), 'en');
+  assert.strictEqual(store.chatLang('slack', 'T2-C1'), 'zh-Hans');
+  assert.deepStrictEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).langs).sort(), ['["slack","T2-C1"]', 'not json']);
 });

@@ -16,7 +16,7 @@ This covers the shared OneTag bots, @OneTagAiBot on Telegram and OneTagAi on Dis
 - The bot receives every message in every channel it can see in a server it was added to, whether that channel is connected or not. Server admins can hide channels from it with channel permissions. For a channel that is not connected, the relay discards the message text. It answers only a mention of the bot there.
 - In a connected channel it reads the text of each message, not attachments, embeds or edits.
 - When a channel is connected, the relay fetches up to the last 50 messages before the connect line from Discord and passes them to the owner's machine as context. The bot's announcement in the channel says so. These are handled like any other message: memory only, up to 50 per channel, until the owner's machine picks them up.
-- To label messages, the relay keeps server names, channel names and the server nicknames of people it has seen in servers with a connected channel (up to 5,000 per server, dropped when the server's last channel is disconnected), in memory only. They are never written to disk. A restart drops them.
+- To label messages, the relay keeps server names, channel names and the server nicknames of people it has seen in servers with a connected channel (up to 5,000 per server, dropped when the server's last channel is disconnected), in memory only. It also keeps each server's preferred language, which picks the language of the bot's texts there. They are never written to disk. A restart drops them.
 - The relay stores no Discord token of any user. The only Discord token it holds is its own bot token, from its configuration.
 
 ### On Slack
@@ -25,7 +25,7 @@ This covers the shared OneTag bots, @OneTagAiBot on Telegram and OneTagAi on Dis
 - Slack sends the relay an event for every message in each channel the bot was invited to and in every direct message to the bot, connected or not, plus notices when the bot joins or leaves a channel and when the app is uninstalled. For a chat that is not connected, the relay discards the message text; it answers only a mention of the bot there. Each event is signed by Slack, and the relay checks the signature before reading it.
 - In a connected chat it reads the text of each message, not files or edits.
 - When a channel is connected, the relay fetches up to the last 15 messages from Slack and passes them to the owner's machine as context. The bot's announcement in the channel says so.
-- To label messages, the relay looks up channel names and people's names (display name, else real name) from Slack and keeps them in memory only. A restart drops them.
+- To label messages, the relay looks up channel names and people's names (display name, else real name) from Slack and keeps them in memory only, together with each person's language setting, which picks the language of the bot's replies. A restart drops them.
 - Uninstalling the app from the workspace makes Slack revoke the token; the relay then deletes the token and every binding in that workspace.
 
 ## What the relay stores on disk
@@ -38,6 +38,7 @@ One file, `store.json`, holding:
 - Slack workspaces the app is installed in: workspace id, workspace name, the bot's user id and the bot token (see "On Slack" above). A Slack chat id is `<workspace id>-<channel id>`, and a Slack channel's title is `<workspace> #<channel>`.
 - Chats that were once connected and then disconnected: platform and chat id only, so the bot can say `This chat was disconnected from its session.`
 - For each Telegram group the bot is in: the user id of the person who added it (no name), so that person can get codes and disconnect. It is deleted when the bot leaves the group, and moved when the group becomes a supergroup.
+- For each Telegram group or Slack channel where the bot last posted a code in Chinese: the language tag only (`zh-Hans` or `zh-Hant`, nothing about who), so texts nobody asked for, like the announcement after a session connects, use the same language. English is the default and is not stored. It is deleted when the bot leaves the group or channel (or the Slack app is uninstalled), and moved when a Telegram group becomes a supergroup.
 
 Nothing else about chats is written to disk: no message text, no names or nicknames, no server or channel lists. The relay's logs contain session ids, chat ids and errors, not message text. To limit abuse it keeps, in memory only, the IP addresses that created sessions in the last hour.
 

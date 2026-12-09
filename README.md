@@ -4,6 +4,10 @@
 
 **Connect your AI session to any chat.**
 
+[![npm](https://img.shields.io/npm/v/onetagai)](https://www.npmjs.com/package/onetagai) [![license](https://img.shields.io/badge/license-MIT-blue)](LICENSE)
+
+![Adding the bot to a Telegram group, connecting a session, and asking it a question](assets/demo.gif)
+
 @ it in a Telegram group, a Discord channel or a Slack channel, and the session on your machine answers, with all its context and memory.
 
 Today someone in your group asks you a question, you paste it into your agent, and you paste the answer back. With OneTag they @mention the bot and the session you already have running answers them directly. You keep working in it as usual.
@@ -81,6 +85,8 @@ Nobody else installs anything or signs up. Replying to one of the bot's messages
 When you end the agent session, run `npx -y onetagai stop`. Otherwise the background process keeps running and the session still counts as online: questions are saved for the next `onetag wait`, and once nobody has run `wait` for 10 minutes, a guest who asks is told the session isn't answering right now and that the question is saved.
 
 The package also ships an optional agent skill at `skills/onetag` that spells out how to wait, answer and treat guests.
+
+If OneTag saves you some copy-pasting, a star helps other people find it, and GitHub will tell you about new releases.
 
 ## How it works
 
@@ -251,3 +257,7 @@ import { ask } from "onetagai";
 ```
 
 Its documentation is in [`sdk/README.md`](sdk/README.md) and at https://onetagai.com.
+
+## Contributing
+
+Bug reports and pull requests are welcome. The code has no dependencies and `npm test` runs everything offline. See [CONTRIBUTING.md](CONTRIBUTING.md) for how the code is laid out and what a change needs before it is merged, and [CHANGELOG.md](CHANGELOG.md) for what changed in each release.

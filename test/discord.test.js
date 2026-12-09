@@ -1175,16 +1175,15 @@ test('the READY wait timer is cleared when every guild arrives', async (t) => {
 // ---- language ------------------------------------------------------------------
 
 const { textsFor } = require('../lib/relay/texts');
-const TW = textsFor('zh-Hant');
 const ZH = textsFor('zh-Hans');
 
-test('a guild whose preferred_locale is zh-TW gets Traditional Chinese; GUILD_UPDATE changes it; DMs stay English', async (t) => {
+test('a guild whose preferred_locale is zh-TW gets Simplified Chinese; GUILD_UPDATE changes it; DMs stay English', async (t) => {
   const c = await setup(t);
   await c.handle({ id: GUILD, name: 'Team', preferred_locale: 'zh-TW' }, 'GUILD_UPDATE');
   await c.handle(c.mention(`<@${APP_ID}> hi`));
-  assert.deepStrictEqual(c.texts(), [TW.DISCORD_TEXT.notConnected]);
+  assert.deepStrictEqual(c.texts(), [ZH.DISCORD_TEXT.notConnected]);
   await c.handle(c.mention(`<@${APP_ID}> hi`, { channel: THREAD }));
-  assert.strictEqual(c.texts()[1], TW.DISCORD_TEXT.threads);
+  assert.strictEqual(c.texts()[1], ZH.DISCORD_TEXT.threads);
   await c.handle({ id: GUILD, name: 'Team', preferred_locale: 'zh-CN' }, 'GUILD_UPDATE');
   await c.bindGroup(CHANNEL_B);
   const session = c.store.getSession(c.sid);

@@ -4,7 +4,7 @@ const test = require('node:test');
 const assert = require('node:assert');
 const { TEXT, DISCORD_TEXT, SLACK_TEXT, LANGS, pickLang, textsFor } = require('../lib/relay/texts');
 
-test('pickLang maps locale tags to en, zh-Hans or zh-Hant', () => {
+test('pickLang maps locale tags to en or zh-Hans; every Chinese tag is zh-Hans', () => {
   const table = [
     ['zh-hans', 'zh-Hans'],
     ['zh-Hans-CN', 'zh-Hans'],
@@ -13,13 +13,13 @@ test('pickLang maps locale tags to en, zh-Hans or zh-Hant', () => {
     ['zh-CN', 'zh-Hans'],
     ['zh_CN', 'zh-Hans'],
     ['zh-SG', 'zh-Hans'],
-    ['zh-hant', 'zh-Hant'],
-    ['zh-Hant-TW', 'zh-Hant'],
-    ['zh_Hant_HK', 'zh-Hant'],
-    ['zh-TW', 'zh-Hant'],
-    ['zh_tw', 'zh-Hant'],
-    ['zh-HK', 'zh-Hant'],
-    ['zh-MO', 'zh-Hant'],
+    ['zh-hant', 'zh-Hans'],
+    ['zh-Hant-TW', 'zh-Hans'],
+    ['zh_Hant_HK', 'zh-Hans'],
+    ['zh-TW', 'zh-Hans'],
+    ['zh_tw', 'zh-Hans'],
+    ['zh-HK', 'zh-Hans'],
+    ['zh-MO', 'zh-Hans'],
     ['en', 'en'],
     ['en-US', 'en'],
     ['de', 'en'],
@@ -34,7 +34,7 @@ test('pickLang maps locale tags to en, zh-Hans or zh-Hant', () => {
 });
 
 test('every language has exactly the same keys, and functions stay functions', () => {
-  for (const lang of ['zh-Hans', 'zh-Hant']) {
+  for (const lang of ['zh-Hans', 'zh-Hans']) {
     for (const set of ['TEXT', 'DISCORD_TEXT', 'SLACK_TEXT']) {
       const en = LANGS.en[set];
       const tr = LANGS[lang][set];
@@ -54,7 +54,7 @@ test('textsFor: English is the existing exports; unknown languages get English',
   assert.strictEqual(textsFor(undefined), textsFor('en'));
   assert.strictEqual(textsFor('__proto__'), textsFor('en'));
   assert.strictEqual(textsFor('zh-Hans').TEXT.used, '这个链接已经用过了。');
-  assert.strictEqual(textsFor('zh-Hant').TEXT.used, '這個連結已經用過了。');
+  assert.strictEqual(textsFor('zh-Hant'), textsFor('en'), 'Traditional Chinese texts are gone');
 });
 
 test('the English texts are unchanged', () => {
@@ -69,7 +69,7 @@ test('the English texts are unchanged', () => {
 
 test('translations keep commands, codes and bot names verbatim', () => {
   const s = { owner: 'Ann', title: 'bug' };
-  for (const lang of ['zh-Hans', 'zh-Hant']) {
+  for (const lang of ['zh-Hans', 'zh-Hans']) {
     const { TEXT: T, DISCORD_TEXT: D, SLACK_TEXT: S } = textsFor(lang);
     const help = T.help('OneTagBot');
     for (const piece of ['/connect@OneTagBot', 'npx -y onetagai connect <code>', '/disconnect@OneTagBot', '/disconnect', 'npx -y onetagai stop', '@OneTagBot']) {

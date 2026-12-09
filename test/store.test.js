@@ -356,16 +356,16 @@ test('a chat language is remembered per chat, survives reload, moves and can be 
   const file = tmpFile();
   const store = createStore(file);
   assert.strictEqual(store.chatLang('telegram', '-100'), 'en');
-  store.setChatLang('telegram', -100, 'zh-Hant');
-  assert.strictEqual(store.chatLang('telegram', '-100'), 'zh-Hant');
+  store.setChatLang('telegram', -100, 'zh-Hans');
+  assert.strictEqual(store.chatLang('telegram', '-100'), 'zh-Hans');
   assert.strictEqual(store.chatLang('slack', '-100'), 'en');
-  assert.strictEqual(createStore(file).chatLang('telegram', '-100'), 'zh-Hant');
-  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).langs, { '["telegram","-100"]': 'zh-Hant' });
+  assert.strictEqual(createStore(file).chatLang('telegram', '-100'), 'zh-Hans');
+  assert.deepStrictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).langs, { '["telegram","-100"]': 'zh-Hans' });
   store.moveChatLang('telegram', -100, '-1009');
   assert.strictEqual(store.chatLang('telegram', '-100'), 'en');
-  assert.strictEqual(store.chatLang('telegram', '-1009'), 'zh-Hant');
+  assert.strictEqual(store.chatLang('telegram', '-1009'), 'zh-Hans');
   store.moveChatLang('telegram', '-100', '-1009'); // already moved: no-op
-  assert.strictEqual(store.chatLang('telegram', '-1009'), 'zh-Hant');
+  assert.strictEqual(store.chatLang('telegram', '-1009'), 'zh-Hans');
   // English is the default, so it is not stored; anything unknown is not stored either.
   store.setChatLang('telegram', '-1009', 'en');
   assert.strictEqual(store.chatLang('telegram', '-1009'), 'en');
@@ -386,4 +386,15 @@ test('removing a Slack workspace skips a corrupt language key instead of throwin
   assert.strictEqual(store.chatLang('slack', 'T1-C1'), 'en');
   assert.strictEqual(store.chatLang('slack', 'T2-C1'), 'zh-Hans');
   assert.deepStrictEqual(Object.keys(JSON.parse(fs.readFileSync(file, 'utf8')).langs).sort(), ['["slack","T2-C1"]', 'not json']);
+});
+
+test('a legacy zh-Hant chat language reads as zh-Hans; zh-Hant is no longer stored', () => {
+  const file = tmpFile();
+  fs.writeFileSync(file, JSON.stringify({ langs: { '["telegram","-100"]': 'zh-Hant' } }));
+  const store = createStore(file);
+  assert.strictEqual(store.chatLang('telegram', '-100'), 'zh-Hans');
+  store.moveChatLang('telegram', '-100', '-1009');
+  assert.strictEqual(store.chatLang('telegram', '-1009'), 'zh-Hans');
+  store.setChatLang('telegram', '-1', 'zh-Hant');
+  assert.strictEqual(store.chatLang('telegram', '-1'), 'en');
 });

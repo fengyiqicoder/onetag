@@ -1045,7 +1045,6 @@ test('an oversized events body gets 413 with connection: close', async (t) => {
 
 const { textsFor } = require('../lib/relay/texts');
 const ZH = textsFor('zh-Hans');
-const TW = textsFor('zh-Hant');
 
 test('a zh-CN user gets the Chinese not-connected text; the announce after the claim follows the channel', async (t) => {
   const c = await setup(t);
@@ -1081,8 +1080,8 @@ test('the join text uses the inviter\'s locale; a user without a locale gets Eng
   c.fake.users[`${T1.id}:${BOB}`].locale = 'zh-TW';
   await c.post(T1, { type: 'member_joined_channel', user: T1.bot, inviter: BOB, channel: C, channel_type: 'C', team: T1.id });
   const code = CODE.exec(c.postedTo(T1)[0].markdown_text)[1];
-  assert.strictEqual(c.postedTo(T1)[0].markdown_text, TW.SLACK_TEXT.joined(code));
-  assert.strictEqual(c.store.chatLang('slack', `${T1.id}-${C}`), 'zh-Hant');
+  assert.strictEqual(c.postedTo(T1)[0].markdown_text, ZH.SLACK_TEXT.joined(code));
+  assert.strictEqual(c.store.chatLang('slack', `${T1.id}-${C}`), 'zh-Hans');
   await c.post(T2, { type: 'member_joined_channel', user: T2.bot, inviter: CAROL, channel: C, channel_type: 'C', team: T2.id });
   assert.strictEqual(c.postedTo(T2)[0].markdown_text, JOINED(CODE.exec(c.postedTo(T2)[0].markdown_text)[1]));
   // Leaving the channel forgets its language.

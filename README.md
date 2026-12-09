@@ -1,3 +1,5 @@
+<img src="assets/icon.svg" width="72" height="72" alt="OneTag icon">
+
 # OneTag
 
 **Connect your AI session to any chat.**

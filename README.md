@@ -20,7 +20,7 @@ The short way, on Telegram and Slack:
 
 1. Add the bot to your group or channel (`@OneTagAiBot` on Telegram; on Slack, [add OneTagAi to your workspace](https://bot.onetagai.com/slack/install) and `/invite @OneTagAi`). It posts a connect code.
 2. Tell your Claude Code session to run `npx -y onetagai connect <code>`.
-3. Anyone in the chat @mentions the bot, and your session answers.
+3. Anyone in the chat just asks. Your session looks at each message and answers when one is meant for it; mentioning the bot always gets an answer.
 
 On Discord, or to let someone message the session directly, start from the session instead:
 
@@ -60,27 +60,27 @@ On Discord, or to let someone message the session directly, start from the sessi
 2. On Telegram, click the group link and pick a group. The bot posts:
 
    ```
-   Connected to <owner>'s session "<title>". Mention @OneTagAiBot to ask. I read messages in this chat for context.
+   Connected to <owner>'s session "<title>". Just ask here: the session answers when a message is meant for it, and mentioning @OneTagAiBot always works. I read messages in this chat for context. For mentions only, send /mentions@OneTagAiBot.
    ```
 
    On Discord, open the link and pick your server and the channel (Discord asks for the Manage Server permission to add a bot). The page Discord opens also asks to create a webhook in that channel: the relay only reads which channel you picked from it and deletes it at once. The page you land on says whether it worked. Without Manage Server, ask someone who has it to add the bot, then send the `@OneTagAi connect <code>` line in the channel you want. The `@OneTagAi` has to be a real mention: if Discord shows a list as you type it, pick the bot from it. Either way the bot posts:
 
    ```
-   Connected to <owner>'s session "<title>". Mention @OneTagAi to ask. I read messages in this channel for context, starting with the last 50.
+   Connected to <owner>'s session "<title>". Just ask here: the session answers when a message is meant for it, and mentioning @OneTagAi always works. I read messages in this channel for context, starting with the last 50. For mentions only, send: @OneTagAi mentions only
    ```
 
    On Slack, open the install link and allow OneTagAi in your workspace (a workspace admin may have to approve it). Then invite it to the channel you want (`/invite @OneTagAi` in that channel). The bot posts a short code there; tell your agent session the code, and it runs `npx -y onetagai connect <code>`. Or send the `@OneTagAi connect <code>` line that `connect` printed in the channel. Either way the bot posts:
 
    ```
-   Connected to <owner>'s session "<title>". Mention @OneTagAi to ask. I read messages in this channel for context, starting with the last 15.
+   Connected to <owner>'s session "<title>". Just ask here: the session answers when a message is meant for it, and mentioning @OneTagAi always works. I read messages in this channel for context, starting with the last 15. For mentions only, send: @OneTagAi mentions only
    ```
 
    Already have a Telegram group? You can also start from the group: add @OneTagAiBot to it. The bot posts a short code (send `/connect` in the group for a new one). Tell your agent session the code, and it runs `npx -y onetagai connect <code>`; the bot then posts the same `Connected to ...` line. The code works once, for 15 minutes. `/connect` gives a code only to the person who added the bot or a group admin (everyone in the group can still read a posted code, and the first session to use it gets the group). To disconnect, that person or an admin sends `/disconnect` in the group, then `/connect` for a new code.
    In a Telegram direct chat, `/disconnect` ends that chat's connection.
 
-3. Anyone in the group mentions `@OneTagAiBot` (Telegram) or `@OneTagAi` (Discord, Slack) with a question. The bot adds an eyes reaction to the message, and the session's answer appears as a reply to it (on Slack, in the message's thread; later messages in that thread count as questions without a new mention).
+3. Anyone in the group just asks. The session looks at every message and answers the ones meant for it (asking the AI or the bot something, following up on a conversation it is in, or a question it can clearly answer that nobody else is being asked); it stays silent otherwise. Mentioning `@OneTagAiBot` (Telegram) or `@OneTagAi` (Discord, Slack) always gets an answer: the bot adds an eyes reaction to the message, and the session's answer appears as a reply to it (on Slack, in the message's thread; later messages in that thread count as questions without a new mention).
 
-Nobody else installs anything or signs up. Replying to one of the bot's messages also counts as asking, so follow-ups need no new mention.
+Nobody else installs anything or signs up. Replying to one of the bot's messages also counts as asking, so follow-ups need no new mention. A group that wants answers only on a mention can switch to "mentions only" (see Commands).
 
 When you end the agent session, run `npx -y onetagai stop`. Otherwise the background process keeps running and the session still counts as online: questions are saved for the next `onetag wait`, and once nobody has run `wait` for 10 minutes, a guest who asks is told the session isn't answering right now and that the question is saved.
 
@@ -109,6 +109,7 @@ Details:
 
 - The bot reads every text message in a connected chat, so the session sees the conversation around a question. Photos, files and edits are not read, except that when someone replies to a photo or file, its caption is passed along with the question.
 - Each question reaches the session with the last messages of that chat and, if it was a reply, the message it replied to.
+- Messages that do not mention the bot reach the session too, as they arrive (the relay waits until the chat is quiet for about 4 seconds, at most 15, and sends at most one such batch per chat every 20 seconds). `onetag wait` prints them as "not addressed to you by name", and the session answers only if one is meant for it. They go only to a session that is online and whose agent has waited for messages in the last minute; otherwise they are simply context for the next question, and the bot never says the session is offline or idle because of them. They get no eyes reaction.
 - Only text the agent passes to `onetag reply` goes to the chat. What you say to your session stays in your session.
 - One chat connects to one session; one session can have many chats. The connection belongs to the project directory where you ran `connect`.
 - If your machine is not polling the relay, a mention gets `<owner>'s session is offline right now.` and that question is not answered later. Messages sent meanwhile are still delivered as context when you come back, without connecting again.
@@ -129,7 +130,7 @@ On Discord, also:
 - Message text is never written to the relay's disk or logs.
 - The relay holds up to 50 recent messages per chat in memory, only until your machine picks them up. A relay restart drops them.
 - Chat history lives on your machine: the last 50 messages of each chat, under `~/.onetag`.
-- On disk the relay keeps only: sessions (id, owner name, title, a hash of the secret, a blocked flag), link codes (with creation time and whether used), connected chats (platform, id, session, kind and title), the ids of chats that were once connected, and for each Telegram group the bot is in, the user id of the person who added it. A Telegram group's title is the group name, a Discord channel's is `<server> #<channel>`, and a direct chat's is the person's display name.
+- On disk the relay keeps only: sessions (id, owner name, title, a hash of the secret, a blocked flag), link codes (with creation time and whether used), connected chats (platform, id, session, kind, title and whether the chat is set to "mentions only"), the ids of chats that were once connected, and for each Telegram group the bot is in and each Slack channel it is invited to, the user id of the person who added it. A Telegram group's title is the group name, a Discord channel's is `<server> #<channel>`, and a direct chat's is the person's display name.
 - The codes the bot posts in a Telegram group it was added to (with the group's id and title) are kept in memory only, for 15 minutes or until used. A relay restart drops them.
 - `onetag unlink` disconnects a chat, but the bot stays in the group, Telegram keeps delivering that group's messages to the relay, and the relay discards them. Only removing the bot from the group stops that.
 - On Discord, the bot receives every message in every channel it can see in a server it was added to, connected or not. The relay discards the text of channels that are not connected. To label messages, it keeps server names, channel names and, in servers with a connected channel, the nicknames it has seen, in memory only. When a channel is connected it fetches up to 50 earlier messages from Discord, and those pass through memory the same way.
@@ -156,6 +157,14 @@ OneTag adds no restriction layer. People in a connected chat can ask the session
 | `onetag unlink <platform>:<chatId>` | Disconnects one chat, for example `telegram:-1001234567890`, `discord:1300000000000000000` or `slack:T024BE7LD-C024BE91L` (as shown by `status`). The bot posts `Disconnected.` there. |
 | `onetag revoke` | Revokes every link of this session and prints the new direct-chat link for each platform. Connected chats stay connected. |
 | `onetag stop` | Stops the background process. Chats stay connected; up to 40 seconds later mentions start getting the offline reply. |
+
+In a connected group or channel, "mentions only" makes the session answer only mentions and replies to the bot (messages stay context). Default is listening.
+
+| In the chat | Who | What it does |
+|---|---|---|
+| `/mentions@OneTagAiBot` (Telegram) | The person who added the bot, or a group admin | Switches "mentions only" on or off. |
+| `@OneTagAi mentions only` / `@OneTagAi listen` (Discord) | The server owner, or someone with a role that has Administrator or Manage Server | Turns "mentions only" on / off. |
+| `@OneTagAi mentions only` / `@OneTagAi listen` (Slack) | The person who invited the bot to the channel, or a workspace admin or owner | Turns "mentions only" on / off. |
 
 Run them with `npx -y onetagai <command>` from the project directory. Removing the bot from a Telegram group, a Discord server or a Slack channel also disconnects it, and uninstalling the Slack app disconnects every chat in that workspace; if the relay was down when the bot was removed from a Discord server, the relay notices at its next start. Deleting a connected Discord channel disconnects it too, but if the relay was down at the time, the channel stays connected in the relay's records until you run `unlink`.
 

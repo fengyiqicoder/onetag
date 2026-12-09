@@ -9,6 +9,7 @@ const { createFakeSlack, postEvent } = require('./fake-slack');
 const { createSlack, SCOPES } = require('../lib/relay/slack');
 const { createStore } = require('../lib/relay/store');
 const { createHub } = require('../lib/relay/hub');
+const { createFakeTimers } = require('./fake-timers');
 const { createLimiter } = require('../lib/relay/ratelimit');
 const { createClaims } = require('../lib/relay/claims');
 const { createServer } = require('../lib/relay/server');
@@ -24,7 +25,7 @@ const BOB = 'U0BOB';
 const CAROL = 'U0CAROL';
 
 const ANNOUNCE =
-  'Connected to Ann\'s session "billing bug". Mention @OneTagAi to ask. I read messages in this channel for context, starting with the last 15.';
+  'Connected to Ann\'s session "billing bug". Just ask here: the session answers when a message is meant for it, and mentioning @OneTagAi always works. I read messages in this channel for context, starting with the last 15. For mentions only, send: @OneTagAi mentions only';
 const GREET = `You're talking to Ann's session "billing bug". Just type your question.`;
 const OFFLINE = "Ann's session is offline right now.";
 const IDLE_TEXT = "Ann's session isn't answering right now. Your question is saved and will be answered when it's back.";
@@ -49,7 +50,8 @@ async function setup(t, { install = true, slackOptions = {} } = {}) {
   const now = () => clock.t;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'onetag-slack-'));
   const store = createStore(path.join(dir, 'store.json'), { now });
-  const hub = createHub({ now });
+  const timers = createFakeTimers(clock);
+  const hub = createHub({ now, setTimer: timers.setTimer, clearTimer: timers.clearTimer });
   const published = [];
   const publish = hub.publish;
   hub.publish = (sid, ev) => {
@@ -96,7 +98,7 @@ async function setup(t, { install = true, slackOptions = {} } = {}) {
     if (install) store.saveSlackTeam(team.id, { name: team.name, botToken: team.token, botUserId: team.bot });
   }
   const session = store.createSession({ owner: 'Ann', title: 'billing bug' });
-  const ctx = { fake, clock, store, hub, slack, logs, url, published, claims, sid: session.id, secret: session.secret };
+  const ctx = { fake, clock, timers, store, hub, slack, logs, url, published, claims, sid: session.id, secret: session.secret };
   let n = 0;
   let tsSeq = 1765000000000000n;
   ctx.ts = () => {
@@ -136,6 +138,15 @@ async function setup(t, { install = true, slackOptions = {} } = {}) {
   ctx.events = (sid = ctx.sid) => published.filter((p) => p.sid === sid).map((p) => p.ev);
   ctx.messages = (sid = ctx.sid) => ctx.events(sid).filter((e) => e.type === 'message');
   ctx.online = () => hub.poll(ctx.sid, 0, 0);
+  // A poll from a CLI that takes overheard events, its agent waiting.
+  ctx.listen = () => hub.poll(ctx.sid, 0, 0, { overheard: true });
+  // Overheard events since the last call (they are acknowledged).
+  let cursor = 0;
+  ctx.overheard = async () => {
+    const r = await hub.poll(ctx.sid, cursor, 0, { overheard: true });
+    cursor = r.cursor;
+    return r.events.filter((e) => e.type === 'overheard');
+  };
   ctx.groupCode = () => store.createLink(ctx.sid, 'group');
   ctx.bind = async (team = T1, sid = ctx.sid) => {
     const code = store.createLink(sid, 'group');
@@ -1096,4 +1107,126 @@ test('a join without an inviter uses the channel\'s stored language', async (t) 
   const text = c.postedTo(T1)[0].markdown_text;
   assert.strictEqual(text, ZH.SLACK_TEXT.joined(CODE.exec(text)[1]));
   assert.strictEqual(c.fake.callsTo('users.info').length, 0);
+});
+
+// ---- overheard messages --------------------------------------------------------
+
+const MENTIONS_ONLY = 'Mentions only: the session answers here only when someone mentions me or replies to me. To have it answer whenever a message is meant for it, send @OneTagAi listen';
+const LISTENING = 'Listening: the session looks at every message here and answers when one is meant for it. Mentioning me always works. For mentions only, send @OneTagAi mentions only';
+const NO_MENTIONS = 'Only the person who added me or a workspace admin can change this.';
+const postedText = (p) => p.markdown_text ?? p.text;
+
+test('unmentioned channel messages reach a capable session as one overheard event, with no new API call', async (t) => {
+  const c = await setup(t);
+  await c.bind();
+  await c.listen();
+  await c.say('warm up'); // the author's name is cached now
+  c.timers.advance(30000);
+  assert.strictEqual((await c.overheard()).length, 1);
+  const calls = c.fake.calls.length;
+  const a = await c.say('who broke main?');
+  c.timers.advance(2000);
+  const b = await c.say('no idea', { user: CAROL });
+  c.timers.advance(3999);
+  assert.deepStrictEqual(await c.overheard(), []);
+  c.timers.advance(1);
+  const evs = await c.overheard();
+  assert.strictEqual(evs.length, 1);
+  const ev = evs[0];
+  assert.deepStrictEqual(ev.messageIds, [a.ts, b.ts]);
+  assert.strictEqual(ev.messageId, b.ts);
+  assert.strictEqual(ev.chat.id, `${T1.id}-${C}`);
+  // Only Carol's name lookup (first time seen); nothing per overheard message.
+  assert.deepStrictEqual(c.fake.calls.slice(calls).map((x) => x.method), ['users.info']);
+  // No reaction, no bot text.
+  assert.deepStrictEqual(c.fake.calls.filter((x) => x.method === 'reactions.add'), []);
+  assert.deepStrictEqual(c.postedTo(T1).map(postedText), [ANNOUNCE]);
+  // A reply to it answers the last message, in its thread.
+  const res = await c.slack.send({ chatId: `${T1.id}-${C}`, replyTo: ev.messageId, text: 'answer' });
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(c.postedTo(T1).at(-1).thread_ts, b.ts);
+});
+
+test('a mention during the window is delivered at once and absorbs the held messages', async (t) => {
+  const c = await setup(t);
+  await c.bind();
+  await c.listen();
+  await c.say('build is red');
+  await c.say(`<@${T1.bot}> why?`);
+  c.timers.advance(30000);
+  assert.deepStrictEqual(await c.overheard(), []);
+  assert.strictEqual(c.messages().find((e) => e.mentioned).text, 'why?');
+});
+
+test('old CLIs, offline sessions, bots, edits and DMs never get overheard events; no bot text', async (t) => {
+  const c = await setup(t);
+  await c.bind();
+  await c.online(); // an old CLI: no flag
+  await c.say('hello');
+  c.timers.advance(30000);
+  await c.listen();
+  await c.say('beep', { extra: { bot_id: 'B1' } });
+  await c.say('edited', { extra: { subtype: 'message_changed' } });
+  await c.say(`<@${T1.bot}> hi`, { channel: D, channel_type: 'im' });
+  c.timers.advance(30000);
+  c.clock.t += 60_000; // offline
+  await c.say('anyone?');
+  c.timers.advance(30000);
+  assert.deepStrictEqual(await c.overheard(), []);
+  assert.ok(!c.postedTo(T1).some((p) => postedText(p) === OFFLINE));
+});
+
+test('"@OneTagAi mentions only" / "listen": the inviter or a workspace admin may switch; others are refused', async (t) => {
+  const c = await setup(t);
+  await c.post(T1, { type: 'member_joined_channel', user: T1.bot, channel: C, channel_type: 'C', inviter: BOB });
+  await c.bind();
+  await c.say(`<@${T1.bot}> mentions only`, { user: CAROL });
+  assert.strictEqual(postedText(c.postedTo(T1).at(-1)), NO_MENTIONS);
+  assert.strictEqual(c.store.mentionsOnly('slack', `${T1.id}-${C}`), false);
+  await c.say(`<@${T1.bot}> Mentions only`);
+  assert.strictEqual(postedText(c.postedTo(T1).at(-1)), MENTIONS_ONLY);
+  assert.strictEqual(c.store.mentionsOnly('slack', `${T1.id}-${C}`), true);
+  await c.listen();
+  await c.say('just chatting');
+  c.timers.advance(30000);
+  assert.deepStrictEqual(await c.overheard(), []);
+  c.fake.users[`${T1.id}:U0ADMIN`] = { id: 'U0ADMIN', name: 'admin', is_admin: true, profile: { display_name: 'Ad' } };
+  await c.say(`<@${T1.bot}> listen`, { user: 'U0ADMIN' });
+  assert.strictEqual(postedText(c.postedTo(T1).at(-1)), LISTENING);
+  assert.strictEqual(c.store.mentionsOnly('slack', `${T1.id}-${C}`), false);
+  assert.ok(!c.messages().some((e) => /mentions only|listen/i.test(e.text)));
+});
+
+test('switching to mentions only drops what is held and tells the CLI', async (t) => {
+  const c = await setup(t);
+  await c.post(T1, { type: 'member_joined_channel', user: T1.bot, channel: C, channel_type: 'C', inviter: BOB });
+  await c.bind();
+  await c.listen();
+  await c.say('held for a moment', { user: CAROL });
+  await c.say(`<@${T1.bot}> mentions only`);
+  c.timers.advance(30000);
+  const evs = (await c.hub.poll(c.sid, 0, 0, { overheard: true })).events;
+  assert.deepStrictEqual(evs.filter((e) => e.type === 'overheard'), []);
+  assert.strictEqual(evs.filter((e) => e.type === 'overheard_off').length, 1);
+});
+
+test('a workspace admin who did not invite the bot may switch both ways; the admin flag is checked again after 5 minutes', async (t) => {
+  const c = await setup(t);
+  await c.post(T1, { type: 'member_joined_channel', user: T1.bot, channel: C, channel_type: 'C', inviter: BOB });
+  await c.bind();
+  c.fake.users[`${T1.id}:U0ADMIN`] = { id: 'U0ADMIN', name: 'admin', is_owner: true, profile: { display_name: 'Ad' } };
+  await c.say(`<@${T1.bot}> mentions only`, { user: 'U0ADMIN' });
+  assert.strictEqual(postedText(c.postedTo(T1).at(-1)), MENTIONS_ONLY);
+  await c.say(`<@${T1.bot}> listen`, { user: 'U0ADMIN' });
+  assert.strictEqual(postedText(c.postedTo(T1).at(-1)), LISTENING);
+  assert.strictEqual(c.store.mentionsOnly('slack', `${T1.id}-${C}`), false);
+  // No longer an admin: within 5 minutes the cached flag holds, after that it is looked up again.
+  c.fake.users[`${T1.id}:U0ADMIN`].is_owner = false;
+  const lookups = () => c.fake.calls.filter((x) => x.method === 'users.info').length;
+  c.clock.t += 5 * 60 * 1000 + 1;
+  const before = lookups();
+  await c.say(`<@${T1.bot}> mentions only`, { user: 'U0ADMIN' });
+  assert.strictEqual(lookups(), before + 1);
+  assert.strictEqual(postedText(c.postedTo(T1).at(-1)), NO_MENTIONS);
+  assert.strictEqual(c.store.mentionsOnly('slack', `${T1.id}-${C}`), false);
 });

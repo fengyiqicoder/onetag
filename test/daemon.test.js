@@ -32,9 +32,11 @@ function stubClient() {
       if (wake) wake();
     },
     idles: [],
-    async poll(cursor, signal, { idle } = {}) {
+    overheard: [],
+    async poll(cursor, signal, { idle, overheard } = {}) {
       c.polls.push(cursor);
       c.idles.push(idle);
+      c.overheard.push(overheard);
       while (!queue.length) {
         await new Promise((resolve, reject) => {
           if (signal.aborted) return reject(abortError());
@@ -459,7 +461,7 @@ test('daemon.json is mode 600 and requests without the token get 401', async (t)
   const file = path.join(s.dir, 'daemon.json');
   assert.strictEqual(fs.statSync(file).mode & 0o777, 0o600);
   const info = JSON.parse(fs.readFileSync(file, 'utf8'));
-  assert.deepStrictEqual(info, { pid: process.pid, port: h.port, token: h.token, protocol: 3 });
+  assert.deepStrictEqual(info, { pid: process.pid, port: h.port, token: h.token, protocol: 4 });
   const base = 'http://127.0.0.1:' + h.port;
   assert.strictEqual((await fetch(base + '/status')).status, 401);
   const wrong = await fetch(base + '/status', { headers: { authorization: 'Bearer nope' } });
@@ -679,11 +681,11 @@ test('context dedupe treats string ids by value', async (t) => {
   assert.strictEqual(readLines(chatFile(s.dir, DISCORD)).length, 1);
 });
 
-test('daemon.json carries protocol 3', async (t) => {
+test('daemon.json carries protocol 4', async (t) => {
   const s = setup(t);
   await s.start(stubClient());
   const info = JSON.parse(fs.readFileSync(path.join(s.dir, 'daemon.json'), 'utf8'));
-  assert.strictEqual(info.protocol, 3);
+  assert.strictEqual(info.protocol, 4);
 });
 
 // A stand-in daemon in its own process: answers every request with {} and
@@ -765,7 +767,7 @@ test('ensureDaemon replaces a live daemon whose daemon.json has no protocol', as
   pid = info.pid;
   assert.ok(fs.existsSync(marker), 'the old daemon got POST /stop');
   assert.notStrictEqual(info.pid, old.pid);
-  assert.strictEqual(info.protocol, 3);
+  assert.strictEqual(info.protocol, 4);
   const res = await wait(s.cwd);
   assert.deepStrictEqual(res.items.map((i) => i.event.text), ['still queued?']);
   await daemonRequest(s.cwd, 'POST', '/stop');
@@ -782,7 +784,7 @@ test('ensureDaemon uses a current daemon that replaced the old one before the st
   const current = await spawnStubDaemon(t, newMarker);
   const file = path.join(s.dir, 'daemon.json');
   fs.writeFileSync(file, JSON.stringify({ pid: old.pid, port: old.port, token: 'old' }));
-  const currentInfo = { pid: current.pid, port: current.port, token: 'new', protocol: 3 };
+  const currentInfo = { pid: current.pid, port: current.port, token: 'new', protocol: 4 };
 
   const got = await ensureDaemon(s.cwd, {
     entry: ENTRY,
@@ -862,4 +864,105 @@ test('a ts message id is valid only on slack, and slack needs the ts form', asyn
   client.push(batch(bad));
   await until(() => logs.filter((l) => l.includes('bad messageId')).length === bad.length);
   assert.deepStrictEqual(readPending(s.dir), []);
+});
+
+// ---- overheard messages --------------------------------------------------------
+
+const heardEv = (ids) => ({ type: 'overheard', seq: (seq += 1), chat: CHAT, messageIds: ids, messageId: ids[ids.length - 1] });
+const waitHeard = (cwd, timeout = 2) => daemonRequest(cwd, 'GET', '/wait?overheard=1&timeout=' + timeout);
+
+test('the daemon announces overheard support on every poll', async (t) => {
+  const s = setup(t);
+  const client = stubClient();
+  await s.start(client);
+  client.push(batch([]));
+  await until(() => client.polls.length >= 2);
+  assert.ok(client.overheard.every((v) => v === true));
+});
+
+test('an overheard event becomes an item with its messages and the context before them', async (t) => {
+  const s = setup(t);
+  const client = stubClient();
+  await s.start(client);
+  const a = msg({ text: 'earlier' });
+  const b = msg({ text: 'who knows the deploy key?' });
+  const c = msg({ text: 'not me', from: { id: 'u2', name: 'Bo' } });
+  client.push(batch([a, b, c, heardEv([b.messageId, c.messageId])]));
+  const res = await waitHeard(s.cwd);
+  assert.strictEqual(res.items.length, 1);
+  const item = res.items[0];
+  assert.strictEqual(item.event.type, 'overheard');
+  assert.strictEqual(item.event.messageId, c.messageId);
+  assert.deepStrictEqual(item.messages.map((m) => m.text), ['who knows the deploy key?', 'not me']);
+  assert.deepStrictEqual(item.context.map((m) => m.text), ['earlier']);
+  assert.deepStrictEqual(readPending(s.dir), []);
+});
+
+test('a wait from an older CLI is never handed an overheard item; overheard items never reach pending.json', async (t) => {
+  const s = setup(t);
+  const client = stubClient();
+  await s.start(client);
+  const a = msg();
+  client.push(batch([a, heardEv([a.messageId])]));
+  await until(() => client.polls.length >= 2);
+  assert.deepStrictEqual(readPending(s.dir), []);
+  const res = await wait(s.cwd, 0.2);
+  assert.deepStrictEqual(res.items, []);
+  const q = msg({ mentioned: true, text: 'question' });
+  client.push(batch([q]));
+  const res2 = await wait(s.cwd);
+  assert.deepStrictEqual(res2.items.map((i) => i.event.text), ['question']);
+});
+
+test('a newer overheard event takes over an older one; a question or mentions-only drops it', async (t) => {
+  const s = setup(t);
+  const client = stubClient();
+  await s.start(client);
+  const a = msg();
+  const b = msg();
+  client.push(batch([a, heardEv([a.messageId]), b, heardEv([b.messageId])]));
+  await until(() => client.polls.length >= 2);
+  let res = await waitHeard(s.cwd);
+  assert.deepStrictEqual(res.items.map((i) => i.event.messageIds), [[a.messageId, b.messageId]]);
+  const c = msg();
+  client.push(batch([c, heardEv([c.messageId]), msg({ mentioned: true, text: 'q' })]));
+  await until(() => client.polls.length >= 3);
+  res = await waitHeard(s.cwd);
+  assert.deepStrictEqual(res.items.map((i) => i.event.type), ['message']);
+  const d = msg();
+  client.push(batch([d, heardEv([d.messageId]), { type: 'overheard_off', seq: (seq += 1), chat: CHAT }]));
+  await until(() => client.polls.length >= 4);
+  res = await waitHeard(s.cwd, 0.2);
+  assert.deepStrictEqual(res.items, []);
+});
+
+test('an overheard event sent again, invalid, or naming unknown messages is dropped', async (t) => {
+  const s = setup(t);
+  const client = stubClient();
+  await s.start(client);
+  const a = msg();
+  const ev = heardEv([a.messageId]);
+  client.push(batch([a, ev]));
+  await until(() => client.polls.length >= 2);
+  assert.strictEqual((await waitHeard(s.cwd)).items.length, 1);
+  client.push(batch([JSON.parse(JSON.stringify(ev))]));
+  client.push(batch([heardEv([12345678])]));
+  client.push(batch([{ ...heardEv([a.messageId]), chat: { ...CHAT, kind: 'dm' } }]));
+  client.push(batch([{ ...heardEv([a.messageId]), messageId: 1 }]));
+  client.push(batch([heardEv(Array.from({ length: 21 }, (_, i) => i + 1))]));
+  await until(() => client.polls.length >= 7);
+  assert.deepStrictEqual((await waitHeard(s.cwd, 0.2)).items, []);
+});
+
+test('a stale overheard item is not handed over', async (t) => {
+  let clock = 1_000_000;
+  const s = setup(t, { now: () => clock });
+  const client = stubClient();
+  await s.start(client);
+  const a = msg();
+  client.push(batch([a, heardEv([a.messageId])]));
+  await until(() => client.polls.length >= 2);
+  clock += 11 * 60 * 1000;
+  const res = await waitHeard(s.cwd, 0.2);
+  assert.deepStrictEqual(res.items, []);
 });

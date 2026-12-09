@@ -398,3 +398,39 @@ test('a legacy zh-Hant chat language reads as zh-Hans; zh-Hant is no longer stor
   store.setChatLang('telegram', '-1', 'zh-Hant');
   assert.strictEqual(store.chatLang('telegram', '-1'), 'en');
 });
+
+test('mentions only is kept per connected chat, survives reload and rebinding, and goes with the binding', () => {
+  const file = tmpFile();
+  const store = createStore(file);
+  const a = store.createSession({ owner: 'max', title: 'a' }).id;
+  assert.strictEqual(store.mentionsOnly('telegram', '-100'), false);
+  store.setMentionsOnly('telegram', '-100', true); // not connected: nothing stored
+  assert.strictEqual(store.mentionsOnly('telegram', '-100'), false);
+  store.bind('telegram', '-100', a, { kind: 'group', title: 'Team' });
+  store.setMentionsOnly('telegram', '-100', true);
+  assert.strictEqual(store.mentionsOnly('telegram', '-100'), true);
+  assert.strictEqual(createStore(file).mentionsOnly('telegram', '-100'), true);
+  // bindingFor and chatsOf keep their shape.
+  assert.deepStrictEqual(store.bindingFor('telegram', '-100'), { sessionId: a, kind: 'group', title: 'Team' });
+  store.bind('telegram', '-100', a, { kind: 'group', title: 'Team 2' });
+  assert.strictEqual(store.mentionsOnly('telegram', '-100'), true);
+  store.setMentionsOnly('telegram', '-100', false);
+  assert.strictEqual(store.mentionsOnly('telegram', '-100'), false);
+  assert.strictEqual(JSON.parse(fs.readFileSync(file, 'utf8')).bindings['["telegram","-100"]'].mentionsOnly, undefined);
+  store.setMentionsOnly('telegram', '-100', true);
+  store.unbind('telegram', '-100');
+  store.bind('telegram', '-100', a, { kind: 'group', title: 'Team' });
+  assert.strictEqual(store.mentionsOnly('telegram', '-100'), false);
+});
+
+test('removing a Slack workspace forgets who invited the bot to its channels, and nothing else', () => {
+  const store = createStore(tmpFile());
+  store.saveSlackTeam('T1', { name: 'Acme', botToken: 'xoxb-1', botUserId: 'UB' });
+  store.setAdder('slack', 'T1-C1', 'U1');
+  store.setAdder('slack', 'T2-C1', 'U2');
+  store.setAdder('telegram', '-100', '7');
+  store.removeSlackTeam('T1');
+  assert.strictEqual(store.adderOf('slack', 'T1-C1'), null);
+  assert.strictEqual(store.adderOf('slack', 'T2-C1'), 'U2');
+  assert.strictEqual(store.adderOf('telegram', '-100'), '7');
+});

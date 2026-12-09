@@ -122,6 +122,8 @@ test('poll passes the cursor and honours abort', async () => {
     const idle = c.poll(42, undefined, { idle: 615 });
     assert.deepStrictEqual(await idle, { events: [{ type: 'x' }], cursor: 43 });
     assert.strictEqual(srv.requests[2].url, '/v1/sessions/abc/poll?cursor=42&idle=615');
+    await c.poll(42, undefined, { idle: 0, overheard: true });
+    assert.strictEqual(srv.requests[3].url, '/v1/sessions/abc/poll?cursor=42&idle=0&overheard=1');
   } finally {
     await srv.close();
   }

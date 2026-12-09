@@ -337,6 +337,23 @@ test('poll passes a valid idle value to the hub and treats anything else as 0', 
   }
 });
 
+test('poll announces overheard support to the hub only with overheard=1', async (t) => {
+  const { req, newSession, hub } = await setup(t);
+  const s = await newSession();
+  const chat = { platform: 'telegram', id: '-100', kind: 'group', title: 'Team' };
+  const poll = (query) => req('GET', `/v1/sessions/${s.id}/poll?cursor=0${query}`, { token: s.secret });
+  for (const [query, takes] of [
+    ['&overheard=1', true],
+    ['', false],
+    ['&overheard=true', false],
+    ['&overheard=1&idle=0', true],
+  ]) {
+    assert.strictEqual((await poll(query)).status, 200);
+    assert.strictEqual(hub.overhear(s.id, chat, 5), takes, query);
+    hub.drop(s.id, 'telegram', '-100');
+  }
+});
+
 test('a client that disconnects during a held poll does not break the server', async (t) => {
   const { base, req, newSession, hub } = await setup(t);
   const s = await newSession();
@@ -742,7 +759,7 @@ test('claiming a code binds the chat, announces it and publishes bound', async (
   assert.strictEqual(store.bindingFor('telegram', '-100').sessionId, s.id);
   await tg.idle();
   assert.deepStrictEqual(fake.sent.map((b) => [b.chat_id, b.text, b.reply_parameters]), [
-    ['-100', `Connected to Ann's session "billing bug". Mention @${BOT} to ask. I read messages in this chat for context.`, undefined],
+    ['-100', `Connected to Ann's session "billing bug". Just ask here: the session answers when a message is meant for it, and mentioning @${BOT} always works. I read messages in this chat for context. For mentions only, send /mentions@${BOT}.`, undefined],
   ]);
   const events = (await hub.poll(s.id, 0, 0)).events;
   assert.strictEqual(events.length, 1);

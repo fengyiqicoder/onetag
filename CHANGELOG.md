@@ -2,9 +2,11 @@
 
 Versions are the npm package `onetagai`. Changes to the shared relay at bot.onetagai.com reach everyone at once and are listed under the date they went live.
 
-## Relay, unreleased
+## 2.3.0
 
-- A bot message is retried up to two more times when the relay could not connect to the platform, or the platform answered with a server error.
+- People can just ask in a connected group or channel: the session sees each message that does not mention the bot (batched a few seconds apart, at most one batch per chat every 20 seconds) and answers only when it is meant for it. Mentioning the bot always works, as before. `onetag wait` prints these as "not addressed to you by name"; a CLI before 2.3.0 is never sent them.
+- "Mentions only" per chat: `/mentions@OneTagAiBot` on Telegram (the person who added the bot or a group admin), `@OneTagAi mentions only` / `@OneTagAi listen` on Discord (server owner, Administrator or Manage Server) and Slack (the person who invited the bot, or a workspace admin).
+- Relay: a bot message is retried up to two more times when the relay could not connect to the platform, or the platform answered with a server error.
 
 ## Relay, 2026-12-09
 

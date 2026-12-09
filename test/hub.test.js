@@ -197,3 +197,205 @@ test('the idle time reported by the latest poll is kept per session', async () =
   await hub.poll('s', 0, 1, { idleSec: 0 });
   assert.strictEqual(hub.idleFor('s'), 0);
 });
+
+// ---- overheard messages -------------------------------------------------------
+
+const { createFakeTimers } = require('./fake-timers');
+
+function overheardHub(options = {}) {
+  const clock = { t: 1_000_000 };
+  const timers = createFakeTimers(clock);
+  const hub = createHub({ now: () => clock.t, setTimer: timers.setTimer, clearTimer: timers.clearTimer, ...options });
+  return { clock, timers, hub };
+}
+
+// A capable session that is polling (held open) with its agent waiting.
+function listen(hub, sid = 's', { overheard = true, idleSec = 0 } = {}) {
+  hub.poll(sid, 0, 60_000, { overheard, idleSec });
+}
+
+const overheardOf = (hub, sid = 's') =>
+  hub.poll(sid, 0, 0, { overheard: true }).then((r) => r.events.filter((e) => e.type === 'overheard'));
+
+test('overheard messages are held for the quiet window, then published as one event in order', async () => {
+  const { hub, timers } = overheardHub();
+  listen(hub);
+  assert.strictEqual(hub.overhear('s', chat(1), 11), true);
+  timers.advance(2000);
+  hub.overhear('s', chat(1), 12);
+  timers.advance(3999);
+  assert.deepStrictEqual(await overheardOf(hub), []);
+  listen(hub);
+  timers.advance(1);
+  const [ev] = await overheardOf(hub);
+  assert.deepStrictEqual(ev.messageIds, [11, 12]);
+  assert.strictEqual(ev.messageId, 12);
+  assert.deepStrictEqual(ev.chat, chat(1));
+});
+
+test('a busy chat is released after the longest hold', async () => {
+  const { hub, timers } = overheardHub();
+  listen(hub);
+  for (let i = 0; i < 6; i++) {
+    hub.overhear('s', chat(1), i);
+    timers.advance(3000);
+  }
+  // 18 s after the first: released at 15 s with the first five.
+  const [ev] = await overheardOf(hub);
+  assert.deepStrictEqual(ev.messageIds, [0, 1, 2, 3, 4]);
+});
+
+test('at most one overheard event per chat per 20 s', async () => {
+  const { hub, timers, clock } = overheardHub();
+  listen(hub);
+  hub.overhear('s', chat(1), 1);
+  timers.advance(4000);
+  const first = await hub.poll('s', 0, 0, { overheard: true });
+  const at = clock.t;
+  listen(hub, 's');
+  hub.overhear('s', chat(1), 2);
+  timers.advance(4000);
+  let r = await hub.poll('s', first.cursor, 0, { overheard: true });
+  assert.deepStrictEqual(r.events, []);
+  timers.advance(at + 20000 - clock.t - 1);
+  r = await hub.poll('s', first.cursor, 0, { overheard: true });
+  assert.deepStrictEqual(r.events, []);
+  timers.advance(1);
+  r = await hub.poll('s', first.cursor, 0, { overheard: true });
+  assert.deepStrictEqual(r.events.map((e) => e.messageIds), [[2]]);
+});
+
+test('held ids per chat are capped, the oldest dropped', async () => {
+  const { hub, timers } = overheardHub();
+  listen(hub);
+  for (let i = 0; i < 25; i++) hub.overhear('s', chat(1), i);
+  timers.advance(4000);
+  const [ev] = await overheardOf(hub);
+  assert.strictEqual(ev.messageIds.length, 20);
+  assert.strictEqual(ev.messageIds[0], 5);
+});
+
+test('a mention drops what is held for its chat, not for others', async () => {
+  const { hub, timers } = overheardHub();
+  listen(hub);
+  hub.overhear('s', chat(1), 1);
+  hub.overhear('s', chat(2), 2);
+  hub.publish('s', { ...msg(1, 'hey bot'), mentioned: true, messageId: 3 });
+  timers.advance(5000);
+  const evs = await overheardOf(hub);
+  assert.deepStrictEqual(evs.map((e) => e.chat.id), [2]);
+});
+
+test('a mention removes an overheard event for its chat not yet picked up', async () => {
+  const { hub, timers } = overheardHub();
+  listen(hub);
+  hub.overhear('s', chat(1), 1);
+  timers.advance(4000); // published; nobody polled since
+  hub.publish('s', { ...msg(1, 'hey bot'), mentioned: true, messageId: 3 });
+  const r = await hub.poll('s', 0, 0, { overheard: true });
+  assert.deepStrictEqual(r.events.map((e) => e.type), ['message']);
+});
+
+test('an old poller never gets overheard events', async () => {
+  const { hub, timers } = overheardHub();
+  listen(hub, 's', { overheard: false });
+  assert.strictEqual(hub.overhear('s', chat(1), 1), false);
+  timers.advance(30000);
+  const r = await hub.poll('s', 0, 0);
+  assert.deepStrictEqual(r.events, []);
+  assert.strictEqual(timers.pending(), 0);
+});
+
+test('an offline session, an unknown one, or one whose agent stopped waiting gets nothing', async () => {
+  const { hub, timers, clock } = overheardHub();
+  assert.strictEqual(hub.overhear('nobody', chat(1), 1), false);
+  await hub.poll('s', 0, 0, { overheard: true });
+  clock.t += 41_000; // offline
+  assert.strictEqual(hub.overhear('s', chat(1), 1), false);
+  await hub.poll('s', 0, 0, { overheard: true, idleSec: 120 });
+  assert.strictEqual(hub.overhear('s', chat(1), 1), false);
+  assert.strictEqual(timers.pending(), 0);
+});
+
+test('a session that went away during the window gets nothing', async () => {
+  const { hub, timers, clock } = overheardHub();
+  await hub.poll('s', 0, 0, { overheard: true });
+  hub.overhear('s', chat(1), 1);
+  clock.t += 41_000;
+  timers.advance(0);
+  const r = await hub.poll('s', 0, 0, { overheard: true });
+  assert.deepStrictEqual(r.events, []);
+});
+
+test('an overheard event not yet picked up merges into the next one', async () => {
+  const { hub, timers } = overheardHub({ overheardEveryMs: 0 });
+  await hub.poll('s', 0, 0, { overheard: true }); // no poll is held open meanwhile
+  hub.overhear('s', chat(1), 1);
+  timers.advance(4000);
+  hub.overhear('s', chat(1), 2);
+  timers.advance(4000);
+  const evs = await overheardOf(hub);
+  assert.deepStrictEqual(evs.map((e) => e.messageIds), [[1, 2]]);
+});
+
+test('drop forgets what is held for the chat', async () => {
+  const { hub, timers } = overheardHub();
+  listen(hub);
+  hub.overhear('s', chat(1), 1);
+  hub.drop('s', 'telegram', 1);
+  timers.advance(5000);
+  assert.deepStrictEqual(await overheardOf(hub), []);
+});
+
+test('an overheard event wakes a waiting poll', async () => {
+  const { hub, timers } = overheardHub();
+  const p = hub.poll('s', 0, 60_000, { overheard: true });
+  hub.overhear('s', chat(1), 7);
+  timers.advance(4000);
+  const r = await p;
+  assert.deepStrictEqual(r.events.map((e) => [e.type, e.messageId]), [['overheard', 7]]);
+});
+
+test('an overheard event a poll already returned is not merged into the next one', async (t) => {
+  const { hub, timers } = overheardHub({ overheardEveryMs: 0 });
+  listen(hub);
+  hub.overhear('s', chat(1), 1);
+  timers.advance(4000);
+  const first = await hub.poll('s', 0, 0, { overheard: true }); // handed out, not yet acknowledged
+  assert.deepStrictEqual(first.events.map((e) => e.messageIds), [[1]]);
+  hub.overhear('s', chat(1), 2);
+  timers.advance(4000);
+  const r = await hub.poll('s', 0, 0, { overheard: true });
+  assert.deepStrictEqual(r.events.map((e) => e.messageIds), [[1], [2]]);
+});
+
+test('forget drops what is held and queued for a chat and tells a capable session', async (t) => {
+  const { hub, timers } = overheardHub({ overheardEveryMs: 0 });
+  listen(hub);
+  hub.overhear('s', chat(1), 1);
+  timers.advance(4000); // queued
+  hub.overhear('s', chat(1), 2); // held
+  hub.overhear('s', chat(2), 3);
+  hub.forget('s', chat(1));
+  timers.advance(30000);
+  const r = await hub.poll('s', 0, 0, { overheard: true });
+  assert.deepStrictEqual(
+    r.events.map((e) => [e.type, e.chat.id]),
+    [['overheard_off', 1], ['overheard', 2]],
+  );
+  // An old poller is not told.
+  const old = overheardHub();
+  old.hub.poll('s', 0, 0);
+  old.hub.forget('s', chat(1));
+  assert.deepStrictEqual((await old.hub.poll('s', 0, 0)).events, []);
+});
+
+test('stop clears every held timer', async () => {
+  const { hub, timers } = overheardHub();
+  listen(hub);
+  hub.overhear('s', chat(1), 1);
+  hub.overhear('s', chat(2), 2);
+  assert.strictEqual(timers.pending(), 2);
+  hub.stop();
+  assert.strictEqual(timers.pending(), 0);
+});

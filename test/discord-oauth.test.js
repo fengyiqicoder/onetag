@@ -29,7 +29,7 @@ const REFRESH = 'REFRESH-TOKEN-xyz';
 const OAUTH_CODE = 'OAUTH-CODE-qwe';
 
 const ANNOUNCE =
-  'Connected to Ann\'s session "billing bug". Mention @OneTagAi to ask. I read messages in this channel for context, starting with the last 50.';
+  'Connected to Ann\'s session "billing bug". Just ask here: the session answers when a message is meant for it, and mentioning @OneTagAi always works. I read messages in this channel for context, starting with the last 50. For mentions only, send: @OneTagAi mentions only';
 const DID_NOT_FINISH = 'Discord did not finish the authorization. Open the link again.';
 const INVALID = "This link isn't valid.";
 const USED = 'This link has already been used.';

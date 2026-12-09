@@ -168,7 +168,7 @@ test('end to end against a fake Slack', async (t) => {
   const qid = (channel, ts) => `slack:${TEAM.id}-${channel}:${ts}`;
   const sessionId = () => JSON.parse(fs.readFileSync(identityFile, 'utf8')).id;
   const online = () => relay.hub.isOnline(sessionId());
-  const announce = `Connected to ${OWNER}'s session "${TITLE}". Mention @OneTagAi to ask. I read messages in this channel for context, starting with the last 15.`;
+  const announce = `Connected to ${OWNER}'s session "${TITLE}". Just ask here: the session answers when a message is meant for it, and mentioning @OneTagAi always works. I read messages in this channel for context, starting with the last 15. For mentions only, send: @OneTagAi mentions only`;
 
   async function cleanup() {
     notePid();

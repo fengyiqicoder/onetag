@@ -11,6 +11,7 @@ const { createStore } = require('../lib/relay/store');
 const { createHub } = require('../lib/relay/hub');
 const { createLimiter } = require('../lib/relay/ratelimit');
 const { createClaims } = require('../lib/relay/claims');
+const { createFakeTimers } = require('./fake-timers');
 
 const BOT = 'OneTagBot';
 const GROUP = { id: -100, type: 'supergroup', title: 'Team' };
@@ -39,7 +40,7 @@ const HELP_TEXT = [
   '',
   'I read the messages in a connected chat so the session has context. To stop, the owner runs: npx -y onetagai stop',
 ].join('\n');
-const ANNOUNCE = `Connected to Ann's session "billing bug". Mention @${BOT} to ask. I read messages in this chat for context.`;
+const ANNOUNCE = `Connected to Ann's session "billing bug". Just ask here: the session answers when a message is meant for it, and mentioning @${BOT} always works. I read messages in this chat for context. For mentions only, send /mentions@${BOT}.`;
 const GREET = `You're talking to Ann's session "billing bug". Just type your question.`;
 const CODE_TEXT = (code) =>
   [
@@ -69,7 +70,8 @@ async function setup(t, { sleep: limiterSleep, options = {} } = {}) {
   const fake = await createFakeTelegram({ id: 999, username: BOT });
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'onetag-tg-'));
   const store = createStore(path.join(dir, 'store.json'), { now });
-  const hub = createHub({ now });
+  const timers = createFakeTimers(clock);
+  const hub = createHub({ now, setTimer: timers.setTimer, clearTimer: timers.clearTimer });
   const limiter = createLimiter({ now, sleep: limiterSleep || sleep });
   const claims = createClaims({ now });
   const logs = [];
@@ -94,7 +96,7 @@ async function setup(t, { sleep: limiterSleep, options = {} } = {}) {
   });
   const session = store.createSession({ owner: 'Ann', title: 'billing bug' });
   let nextMessageId = 1;
-  const ctx = { clock, fake, store, hub, tg, logs, claims, sid: session.id };
+  const ctx = { clock, timers, fake, store, hub, tg, logs, claims, sid: session.id };
 
   ctx.message = (text, { chat = GROUP, from = BOB, entities, reply, extra } = {}) => ({
     message: {
@@ -133,7 +135,11 @@ async function setup(t, { sleep: limiterSleep, options = {} } = {}) {
       new_chat_member: { user: { id: 999, is_bot: true }, status: newStatus },
     },
   });
-  ctx.events = async (sid = ctx.sid) => (await hub.poll(sid, 0, 0)).events;
+  ctx.events = async (sid = ctx.sid, opts) => (await hub.poll(sid, 0, 0, opts)).events;
+  // A poll from a CLI that takes overheard events, its agent waiting.
+  ctx.listen = (sid = ctx.sid) => hub.poll(sid, 0, 0, { overheard: true });
+  ctx.overheard = async (sid = ctx.sid) =>
+    (await hub.poll(sid, 0, 0, { overheard: true })).events.filter((e) => e.type === 'overheard');
   ctx.texts = () => fake.sent.map((b) => b.text);
   return ctx;
 }
@@ -1210,4 +1216,172 @@ test('a send is not tried again once the relay is stopping', async (t) => {
   assert.deepStrictEqual(await pending, { ok: false, messageIds: [] });
   assert.strictEqual(fetch.failed, 1);
   assert.ok(c.logs.some((a) => a.join(' ') === 'telegram sendMessage gave up after 1 attempts: stopping'));
+});
+
+// ---- overheard messages --------------------------------------------------------
+
+const MENTIONS_ONLY = `Mentions only: the session answers here only when someone mentions me or replies to me. To have it answer whenever a message is meant for it, send /mentions@${BOT}`;
+const LISTENING = `Listening: the session looks at every message here and answers when one is meant for it. Mentioning me always works. For mentions only, send /mentions@${BOT}`;
+const NO_MENTIONS = 'Only the person who added me or a group admin can change this.';
+
+test('unmentioned messages reach a capable session as one overheard event after the quiet window', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.listen();
+  await c.handle(c.message('anyone know why the build fails?'));
+  c.timers.advance(1000);
+  await c.handle(c.message('the CI one', { from: ANNA }));
+  c.timers.advance(3999);
+  assert.deepStrictEqual(await c.overheard(), []);
+  c.timers.advance(1);
+  const [ev] = await c.overheard();
+  assert.deepStrictEqual(ev.messageIds, [2, 3]);
+  assert.strictEqual(ev.messageId, 3);
+  assert.deepStrictEqual(ev.chat, { platform: 'telegram', id: '-100', kind: 'group', title: 'Team' });
+  // Both stay context as before; no reaction, no bot text.
+  const msgs = (await c.events(c.sid, { overheard: true })).filter((e) => e.type === 'message');
+  assert.deepStrictEqual(msgs.map((e) => [e.text, e.mentioned]), [['anyone know why the build fails?', false], ['the CI one', false]]);
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE]);
+  assert.deepStrictEqual(c.fake.reactions, []);
+});
+
+test('a mention during the window is a question at once and absorbs the held messages', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.listen();
+  await c.handle(c.message('build is red'));
+  await c.handle(c.mention(`@${BOT} why?`, { from: ANNA }));
+  const evs = await c.events(c.sid, { overheard: true });
+  const q = evs.find((e) => e.type === 'message' && e.mentioned);
+  assert.strictEqual(q.text, 'why?');
+  c.timers.advance(20000);
+  assert.deepStrictEqual(await c.overheard(), []);
+});
+
+test('an old CLI, an offline session or an idle agent get no overheard event, and no bot text is sent', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.events(); // an old CLI polls without the flag
+  await c.handle(c.message('hello'));
+  c.timers.advance(30000);
+  assert.deepStrictEqual((await c.events()).filter((e) => e.type === 'overheard'), []);
+  // Offline: the last poll is long ago.
+  await c.listen();
+  c.clock.t += 60_000;
+  await c.handle(c.message('anyone?'));
+  c.timers.advance(30000);
+  // An agent that has not waited for a while.
+  await c.hub.poll(c.sid, 0, 0, { overheard: true, idleSec: 300 });
+  await c.handle(c.message('still nobody?'));
+  c.timers.advance(30000);
+  assert.deepStrictEqual(await c.overheard(), []);
+  assert.deepStrictEqual(c.texts(), [ANNOUNCE]);
+});
+
+test('bots, the bot itself, service messages, anonymous admins, commands and direct chats are never overheard', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.listen();
+  await c.handle(c.message('beep', { from: { id: 50, is_bot: true, first_name: 'Other' } }));
+  await c.handle(c.message('me', { from: { id: 999, is_bot: true, username: BOT } }));
+  await c.handle(c.message(undefined, { extra: { new_chat_members: [ANNA] } }));
+  await c.handle(c.message('anon', { from: { id: 1087968824, is_bot: true, first_name: 'Group' }, extra: { sender_chat: GROUP } }));
+  await c.handle(c.message('/stats@OtherBot'));
+  await c.handle({ update_id: 1, edited_message: { message_id: 1, chat: GROUP, from: BOB, date: 1, text: 'edited' } });
+  // A direct chat: every message is a question already.
+  const code = c.store.createLink(c.sid, 'dm');
+  await c.handle(c.message(`/start ${code}`, { chat: BOB_DM }));
+  await c.handle(c.message('hi', { chat: BOB_DM }));
+  // A linked channel's post, forwarded into the group by Telegram.
+  const TG = { id: 777000, is_bot: false, first_name: 'Telegram' };
+  await c.handle(c.message('channel post', { from: TG, extra: { is_automatic_forward: true, sender_chat: { id: -1009, type: 'channel', title: 'News' } } }));
+  await c.handle(c.message('channel post 2', { from: TG }));
+  // An ordinary message is offered, and only it.
+  await c.listen();
+  const plain = c.message('an ordinary message');
+  await c.handle(plain);
+  c.timers.advance(30000);
+  assert.deepStrictEqual((await c.overheard()).map((e) => e.messageIds), [[plain.message.message_id]]);
+});
+
+test('switching to mentions only drops what is held and tells the CLI', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.member('left', 'member')); // Bob added the bot
+  await c.bindGroup();
+  await c.listen();
+  await c.handle(c.message('held for a moment'));
+  await c.handle(c.message('/mentions'));
+  c.timers.advance(30000);
+  const evs = await c.events(c.sid, { overheard: true });
+  assert.deepStrictEqual(evs.filter((e) => e.type === 'overheard'), []);
+  assert.strictEqual(evs.filter((e) => e.type === 'overheard_off').length, 1);
+});
+
+test('/mentions toggles mentions only for the adder or an admin; others are refused', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.member('left', 'member')); // Bob added the bot
+  await c.bindGroup();
+  await c.handle(c.message('/mentions', { from: ANNA }));
+  assert.deepStrictEqual(c.texts().slice(-1), [NO_MENTIONS]);
+  assert.strictEqual(c.store.mentionsOnly('telegram', '-100'), false);
+  await c.handle(c.message(`/mentions@${BOT}`));
+  assert.deepStrictEqual(c.texts().slice(-1), [MENTIONS_ONLY]);
+  assert.strictEqual(c.store.mentionsOnly('telegram', '-100'), true);
+  // Mentions only: messages stay context, nothing is overheard.
+  await c.listen();
+  await c.handle(c.message('just chatting'));
+  c.timers.advance(30000);
+  assert.deepStrictEqual(await c.overheard(), []);
+  // An admin switches it back (once Anna's cached lookup has expired).
+  c.clock.t += 61_000;
+  c.fake.members.set('-100:2', 'administrator');
+  await c.handle(c.message('/mentions', { from: ANNA }));
+  assert.deepStrictEqual(c.texts().slice(-1), [LISTENING]);
+  assert.strictEqual(c.store.mentionsOnly('telegram', '-100'), false);
+  await c.listen();
+  await c.handle(c.message('now listening'));
+  c.timers.advance(4000);
+  assert.strictEqual((await c.overheard()).length, 1);
+  // Never published; addressed to another bot it is ignored.
+  await c.handle(c.message('/mentions@OtherBot'));
+  const texts = (await c.events(c.sid, { overheard: true })).filter((e) => e.type === 'message').map((e) => e.text);
+  assert.ok(!texts.some((x) => x.startsWith('/mentions')));
+  assert.strictEqual(c.store.mentionsOnly('telegram', '-100'), false);
+});
+
+test('/mentions in an unconnected group says so; zh-Hans users get Chinese', async (t) => {
+  const c = await setup(t);
+  await c.handle(c.message('/mentions'));
+  assert.deepStrictEqual(c.texts(), [NOT_BOUND]);
+  await c.bindGroup();
+  await c.handle(c.member('left', 'member'));
+  const ZH_BOB = { ...BOB, language_code: 'zh-hans' };
+  await c.handle(c.message('/mentions', { from: ZH_BOB }));
+  const { textsFor } = require('../lib/relay/texts');
+  assert.strictEqual(c.texts().at(-1), textsFor('zh-Hans').TEXT.mentionsOnly(`/mentions@${BOT}`));
+});
+
+test('overheard events are rate limited per chat, and a reply to one answers its last message', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  const poll = async (cursor) => c.hub.poll(c.sid, cursor, 0, { overheard: true });
+  let r = await poll(0);
+  await c.handle(c.message('one'));
+  c.timers.advance(4000);
+  r = await poll(r.cursor);
+  assert.deepStrictEqual(r.events.filter((e) => e.type === 'overheard').map((e) => e.messageIds), [[2]]);
+  await c.handle(c.message('two'));
+  c.timers.advance(4000);
+  r = await poll(r.cursor);
+  assert.deepStrictEqual(r.events.filter((e) => e.type === 'overheard'), []);
+  c.timers.advance(15999);
+  r = await poll(r.cursor);
+  assert.deepStrictEqual(r.events.filter((e) => e.type === 'overheard'), []);
+  c.timers.advance(1); // 20 s after the first event
+  r = await poll(r.cursor);
+  const evs = r.events.filter((e) => e.type === 'overheard');
+  assert.deepStrictEqual(evs.map((e) => e.messageIds), [[3]]);
+  const res = await c.tg.send({ chatId: '-100', replyTo: evs[0].messageId, text: 'answer' });
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(c.fake.sent.at(-1).reply_parameters.message_id, 3);
 });

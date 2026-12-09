@@ -11,6 +11,7 @@ const { createDiscord } = require('../lib/relay/discord');
 const { createStore } = require('../lib/relay/store');
 const { createHub } = require('../lib/relay/hub');
 const { createLimiter } = require('../lib/relay/ratelimit');
+const { createFakeTimers } = require('./fake-timers');
 
 const APP_ID = '1579778312211927062';
 const BOT_USER = { id: APP_ID, username: 'OneTagAi', bot: true };
@@ -23,9 +24,10 @@ const ROLE_BOT = '1300000000000000040';
 const ROLE_MODS = '1300000000000000041';
 const BOB = { id: '1300000000000000031', username: 'bob', global_name: 'Bob Lee' };
 const CAROL = { id: '1300000000000000032', username: 'carol', global_name: null };
+const OWNER = { id: '1300000000000000033', username: 'owner', global_name: 'Owner' };
 
 const ANNOUNCE =
-  'Connected to Ann\'s session "billing bug". Mention @OneTagAi to ask. I read messages in this channel for context, starting with the last 50.';
+  'Connected to Ann\'s session "billing bug". Just ask here: the session answers when a message is meant for it, and mentioning @OneTagAi always works. I read messages in this channel for context, starting with the last 50. For mentions only, send: @OneTagAi mentions only';
 const GREET = `You're talking to Ann's session "billing bug". Just type your question.`;
 const OFFLINE = "Ann's session is offline right now.";
 const IDLE_TEXT = "Ann's session isn't answering right now. Your question is saved and will be answered when it's back.";
@@ -54,7 +56,8 @@ async function setup(t, { oauth = null, restWrap, limiterSleep, discord = {} } =
   fake.me = BOT_USER;
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'onetag-dc-'));
   const store = createStore(path.join(dir, 'store.json'), { now });
-  const hub = createHub({ now });
+  const timers = createFakeTimers(clock);
+  const hub = createHub({ now, setTimer: timers.setTimer, clearTimer: timers.clearTimer });
   const limiter = createLimiter({ now, sleep: limiterSleep || sleep });
   const logs = [];
   const log = (...args) => logs.push(args.join(' '));
@@ -93,10 +96,11 @@ async function setup(t, { oauth = null, restWrap, limiterSleep, discord = {} } =
     d: {
       id: GUILD,
       name: 'Team',
+      owner_id: OWNER.id,
       roles: [
-        { id: GUILD, name: '@everyone' },
+        { id: GUILD, name: '@everyone', permissions: '1024' },
         { id: ROLE_BOT, name: 'OneTagAi', managed: true, tags: { bot_id: APP_ID } },
-        { id: ROLE_MODS, name: 'mods' },
+        { id: ROLE_MODS, name: 'mods', permissions: '32' },
       ],
       channels: [
         { id: CHANNEL, type: 0, name: 'general' },
@@ -114,7 +118,7 @@ async function setup(t, { oauth = null, restWrap, limiterSleep, discord = {} } =
 
   const session = store.createSession({ owner: 'Ann', title: 'billing bug' });
   let nextId = 1300000000000000500n;
-  const ctx = { clock, fake, store, hub, dc, logs, ws, sid: session.id };
+  const ctx = { clock, timers, fake, store, hub, dc, logs, ws, sid: session.id };
   ctx.newId = () => String(nextId++);
 
   // A MESSAGE_CREATE payload.
@@ -142,7 +146,11 @@ async function setup(t, { oauth = null, restWrap, limiterSleep, discord = {} } =
     await ctx.handle(ctx.mention(`<@${APP_ID}> connect ${code}`, { channel }));
     return code;
   };
-  ctx.events = async (sid = ctx.sid) => (await hub.poll(sid, 0, 0)).events;
+  ctx.events = async (sid = ctx.sid, opts) => (await hub.poll(sid, 0, 0, opts)).events;
+  // A poll from a CLI that takes overheard events, its agent waiting.
+  ctx.listen = (sid = ctx.sid) => hub.poll(sid, 0, 0, { overheard: true });
+  ctx.overheard = async (sid = ctx.sid) =>
+    (await hub.poll(sid, 0, 0, { overheard: true })).events.filter((e) => e.type === 'overheard');
   ctx.messages = async (sid) => (await ctx.events(sid)).filter((e) => e.type === 'message');
   ctx.texts = () => fake.sent.map((s) => s.body.content);
   return ctx;
@@ -1075,11 +1083,18 @@ test('a binding whose channel left the cache is still unbound when its guild is 
   assert.strictEqual(c.store.bindingFor('discord', CHANNEL), null);
 });
 
-test('the guild cache keeps only the name, the bot role id and the preferred locale', async (t) => {
+test('the guild cache keeps only the name, the bot role id, the preferred locale, the owner and the managing roles', async (t) => {
   const c = await setup(t);
-  assert.deepStrictEqual(c.dc.cacheView().guilds.get(GUILD), { name: 'Team', roleId: ROLE_BOT, locale: null });
+  const managers = new Set([ROLE_MODS]);
+  assert.deepStrictEqual(c.dc.cacheView().guilds.get(GUILD), { name: 'Team', roleId: ROLE_BOT, locale: null, ownerId: OWNER.id, managers });
   await c.handle({ id: GUILD, name: 'Team 2', roles: [], members: [], description: 'x', preferred_locale: 'de' }, 'GUILD_UPDATE');
-  assert.deepStrictEqual(c.dc.cacheView().guilds.get(GUILD), { name: 'Team 2', roleId: ROLE_BOT, locale: 'de' });
+  assert.deepStrictEqual(c.dc.cacheView().guilds.get(GUILD), { name: 'Team 2', roleId: ROLE_BOT, locale: 'de', ownerId: OWNER.id, managers });
+  await c.handle({ guild_id: GUILD, role: { id: ROLE_MODS, permissions: '0' } }, 'GUILD_ROLE_UPDATE');
+  assert.deepStrictEqual(c.dc.cacheView().guilds.get(GUILD).managers, new Set());
+  await c.handle({ guild_id: GUILD, role: { id: ROLE_MODS, permissions: '8' } }, 'GUILD_ROLE_UPDATE');
+  assert.deepStrictEqual(c.dc.cacheView().guilds.get(GUILD).managers, managers);
+  await c.handle({ guild_id: GUILD, role_id: ROLE_MODS }, 'GUILD_ROLE_DELETE');
+  assert.deepStrictEqual(c.dc.cacheView().guilds.get(GUILD).managers, new Set());
 });
 
 const G2 = '1300000000000000060';
@@ -1209,4 +1224,129 @@ test('a bot message that gets a 5xx is sent again by the send path; it is delive
   const res = await c.dc.send({ chatId: CHANNEL, replyTo: null, text: 'hi' });
   assert.deepStrictEqual(res, { ok: true, messageIds: ['1300000000000000900'] });
   assert.strictEqual(n, 3);
+});
+
+// ---- overheard messages --------------------------------------------------------
+
+const MENTIONS_ONLY = 'Mentions only: the session answers here only when someone mentions me or replies to me. To have it answer whenever a message is meant for it, send @OneTagAi listen';
+const LISTENING = 'Listening: the session looks at every message here and answers when one is meant for it. Mentioning me always works. For mentions only, send @OneTagAi mentions only';
+const NO_MENTIONS = 'Only a server admin can change this.';
+
+test('unmentioned channel messages reach a capable session as one overheard event, with no API call', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.dc.idle();
+  await c.listen();
+  const calls = c.fake.calls.length;
+  const a = c.message('who broke main?');
+  const b = c.message('no idea', { author: CAROL });
+  await c.handle(a);
+  c.timers.advance(2000);
+  await c.handle(b);
+  c.timers.advance(3999);
+  assert.deepStrictEqual(await c.overheard(), []);
+  c.timers.advance(1);
+  const [ev] = await c.overheard();
+  assert.deepStrictEqual(ev.messageIds, [a.id, b.id]);
+  assert.strictEqual(ev.messageId, b.id);
+  assert.strictEqual(ev.chat.id, CHANNEL);
+  assert.strictEqual(c.fake.calls.length, calls, 'no REST call per overheard message');
+  // A reply to it answers the last message.
+  const res = await c.dc.send({ chatId: CHANNEL, replyTo: ev.messageId, text: 'answer' });
+  assert.strictEqual(res.ok, true);
+  assert.strictEqual(c.fake.sent.at(-1).body.message_reference.message_id, b.id);
+});
+
+test('a mention during the window is delivered at once and absorbs the held messages', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.listen();
+  await c.handle(c.message('build is red'));
+  await c.handle(c.mention(`<@${APP_ID}> why?`));
+  c.timers.advance(30000);
+  assert.deepStrictEqual(await c.overheard(), []);
+  const q = (await c.messages()).find((e) => e.mentioned);
+  assert.strictEqual(q.text, 'why?');
+});
+
+test('old CLIs, offline sessions, bots, webhooks, DMs and threads never get overheard events; no bot text', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.events(); // an old CLI: no flag
+  await c.handle(c.message('hello'));
+  c.timers.advance(30000);
+  assert.deepStrictEqual((await c.events()).filter((e) => e.type === 'overheard'), []);
+  await c.listen();
+  await c.handle(c.message('beep', { author: { id: '1300000000000000090', username: 'b', bot: true } }));
+  await c.handle(c.message('hook', { extra: { webhook_id: '1' } }));
+  await c.handle(c.message('mine', { author: BOT_USER }));
+  await c.handle(c.message('in a thread', { channel: THREAD }));
+  await c.handle(c.message('edited'), 'MESSAGE_UPDATE');
+  c.timers.advance(30000);
+  assert.deepStrictEqual(await c.overheard(), []);
+  c.clock.t += 60_000; // offline
+  await c.handle(c.message('anyone?'));
+  c.timers.advance(30000);
+  assert.deepStrictEqual(await c.overheard(), []);
+  const sent = c.texts().filter((x) => x !== ANNOUNCE);
+  assert.deepStrictEqual(sent, []);
+  // Back online: an ordinary message is offered, and only it.
+  await c.listen();
+  const plain = c.message('an ordinary message');
+  await c.handle(plain);
+  c.timers.advance(30000);
+  assert.deepStrictEqual((await c.overheard()).map((e) => e.messageIds), [[plain.id]]);
+});
+
+test('switching to mentions only drops what is held and tells the CLI', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.listen();
+  await c.handle(c.message('held for a moment'));
+  await c.handle(c.mention(`<@${APP_ID}> mentions only`, { author: OWNER }));
+  c.timers.advance(30000);
+  const evs = await c.events(c.sid, { overheard: true });
+  assert.deepStrictEqual(evs.filter((e) => e.type === 'overheard'), []);
+  assert.strictEqual(evs.filter((e) => e.type === 'overheard_off').length, 1);
+});
+
+test('@everyone with Manage Server, or a role with only Administrator, may switch', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  const ROLE_ADMIN = '1300000000000000042';
+  await c.handle({ guild_id: GUILD, role: { id: ROLE_ADMIN, name: 'admins', permissions: '8' } }, 'GUILD_ROLE_CREATE');
+  const admin = c.mention(`<@${APP_ID}> mentions only`, { author: CAROL });
+  admin.member = { nick: null, roles: [ROLE_ADMIN] };
+  await c.handle(admin);
+  assert.deepStrictEqual(c.texts().slice(-1), [MENTIONS_ONLY]);
+  assert.strictEqual(c.store.mentionsOnly('discord', CHANNEL), true);
+  // Nobody else yet: Bob, no roles, is refused.
+  await c.handle(c.mention(`<@${APP_ID}> listen`));
+  assert.deepStrictEqual(c.texts().slice(-1), [NO_MENTIONS]);
+  await c.handle({ guild_id: GUILD, role: { id: GUILD, name: '@everyone', permissions: '32' } }, 'GUILD_ROLE_UPDATE');
+  await c.handle(c.mention(`<@${APP_ID}> listen`));
+  assert.deepStrictEqual(c.texts().slice(-1), [LISTENING]);
+  assert.strictEqual(c.store.mentionsOnly('discord', CHANNEL), false);
+});
+
+test('"@bot mentions only" and "@bot listen" switch for the server owner or a Manage Server role; others are refused', async (t) => {
+  const c = await setup(t);
+  await c.bindGroup();
+  await c.handle(c.mention(`<@${APP_ID}> mentions only`));
+  assert.deepStrictEqual(c.texts().slice(-1), [NO_MENTIONS]);
+  assert.strictEqual(c.store.mentionsOnly('discord', CHANNEL), false);
+  await c.handle(c.mention(`<@${APP_ID}> Mentions only`, { author: OWNER }));
+  assert.deepStrictEqual(c.texts().slice(-1), [MENTIONS_ONLY]);
+  assert.strictEqual(c.store.mentionsOnly('discord', CHANNEL), true);
+  await c.listen();
+  await c.handle(c.message('just chatting'));
+  c.timers.advance(30000);
+  assert.deepStrictEqual(await c.overheard(), []);
+  const mod = c.message('', { author: CAROL, mentions: [BOT_USER], extra: { content: `<@${APP_ID}> listen`, member: { nick: null, roles: [ROLE_MODS] } } });
+  await c.handle(mod);
+  assert.deepStrictEqual(c.texts().slice(-1), [LISTENING]);
+  assert.strictEqual(c.store.mentionsOnly('discord', CHANNEL), false);
+  // Never published as a message.
+  const texts = (await c.messages()).map((e) => e.text);
+  assert.ok(!texts.some((x) => /mentions only|listen/i.test(x)));
 });

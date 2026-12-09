@@ -382,7 +382,7 @@ test('end to end against a fake Discord (and Telegram on the same relay)', async
 
       const connectId = dcSay(C, ANNA, `<@${APP_ID}> connect ${groupCode}`, { mentions: [BOT_USER] });
       assert.strictEqual(connectId, '1300000000000000200');
-      const announce = `Connected to ${OWNER}'s session "${TITLE}". Mention @OneTagAi to ask. I read messages in this channel for context, starting with the last 50.`;
+      const announce = `Connected to ${OWNER}'s session "${TITLE}". Just ask here: the session answers when a message is meant for it, and mentioning @OneTagAi always works. I read messages in this channel for context, starting with the last 50. For mentions only, send: @OneTagAi mentions only`;
       const sent = await dcSent((s) => s.body.content === announce);
       assert.strictEqual(sent.channelId, C);
       assert.deepStrictEqual(sent.body.allowed_mentions, { parse: [], replied_user: true });
@@ -582,7 +582,7 @@ test('end to end against a fake Discord (and Telegram on the same relay)', async
       assert.ok(openId, 'check 6 left an open Discord question');
       const tgCode = /^ {2}https:\/\/t\.me\/OneTagBot\?startgroup=(\w+)$/m.exec(lastConnect.out)[1];
       tgSay(G, TG_ANNA, '/start@OneTagBot ' + tgCode);
-      const announce = `Connected to ${OWNER}'s session "${TITLE}". Mention @OneTagBot to ask. I read messages in this chat for context.`;
+      const announce = `Connected to ${OWNER}'s session "${TITLE}". Just ask here: the session answers when a message is meant for it, and mentioning @OneTagBot always works. I read messages in this chat for context. For mentions only, send /mentions@OneTagBot.`;
       await waitFor(() => tg.sent.find((s) => s.text === announce && String(s.chat_id) === String(G.id)));
       const n = await ok(['wait', '--timeout', '5']);
       assert.strictEqual(n.out, '[OneTag] Connected to Telegram group "Team G".' + TAIL);

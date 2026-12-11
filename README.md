@@ -8,9 +8,9 @@
 
 ![Adding the bot to a Telegram group, connecting a session, and asking it a question](assets/demo.gif)
 
-@ it in a Telegram group, a Discord channel or a Slack channel, and the session on your machine answers, with all its context and memory.
+Add the bot to a Telegram group, a Discord channel or a Slack channel. People just ask, and the session on your machine answers, with all its context and memory.
 
-Today someone in your group asks you a question, you paste it into your agent, and you paste the answer back. With OneTag they @mention the bot and the session you already have running answers them directly. You keep working in it as usual.
+Today someone in your group asks you a question, you paste it into your agent, and you paste the answer back. With OneTag they ask in the chat, no @ needed, and the session you already have running answers the messages meant for it. You keep working in it as usual.
 
 ## Quick start
 
@@ -252,6 +252,22 @@ Known limits:
 - In an Enterprise Grid organization, a channel shared across its workspaces may also be treated as shared and ignored.
 - On Slack, the app is added to one workspace at a time; installing it on a whole Enterprise Grid organization is refused. Context starts with the 15 most recent messages, and the bot reads text only, not files or edits.
 - On Discord, a direct message needs a server shared with the bot, and is started by sending it a line. The one-click link connects channels only.
+
+## OneTag and Claude Code Channels
+
+[Claude Code Channels](https://code.claude.com/docs/en/channels) is Anthropic's own feature (research preview) for reaching a session from Telegram, Discord or iMessage. Both put a running session in a chat app. They differ in who they are built for.
+
+| | Claude Code Channels | OneTag |
+|---|---|---|
+| Built for | You reaching your own session; groups can be switched on one by one | People in a team chat asking a session you already have running |
+| Chat apps | Telegram, Discord, iMessage | Telegram, Discord, Slack |
+| The bot | You create your own bot and paste its token | One shared bot, or your own relay with your own bots |
+| Setup | Install Bun and the plugin, restart Claude Code with `--channels` | `npx -y onetagai connect` in the session that is already running |
+| Group chats | Off by default; add each group by ID; answers on mention unless `--no-mention` | The bot posts a connect code when it joins; then anyone just asks |
+| Where messages travel | From your machine straight to the chat app | Through a relay that keeps text in memory only, never on disk |
+| Permission prompts | Can be forwarded to the chat | Not forwarded |
+
+Use Channels when it is mostly you messaging your own session, when you want nothing between your machine and the chat app, or when you use iMessage. Use OneTag when other people ask the questions, when your team is on Slack, or when you do not want to create and host a bot. Checked on 2026-12-11 against the Channels documentation and the official Telegram and Discord plugin guides; Channels is a preview and may have changed.
 
 ## License
 

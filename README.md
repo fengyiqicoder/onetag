@@ -84,7 +84,7 @@ Nobody else installs anything or signs up. Replying to one of the bot's messages
 
 When you end the agent session, run `npx -y onetagai stop`. Otherwise the background process keeps running and the session still counts as online: questions are saved for the next `onetag wait`, and once nobody has run `wait` for 10 minutes, a guest who asks is told the session isn't answering right now and that the question is saved.
 
-The package also ships an optional agent skill at `skills/onetag` that spells out how to wait, answer and treat guests.
+The package also ships an optional agent skill at `skills/onetag` that spells out how to wait, answer and treat guests. Install it with `npx skills add fengyiqicoder/onetag`; after that, saying "onetag" in a session is enough.
 
 If OneTag saves you some copy-pasting, a star helps other people find it, and GitHub will tell you about new releases.
 
